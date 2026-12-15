@@ -131,7 +131,10 @@ def _unique_token(raw) -> str:
         alt = f"{token[:38].rstrip('-')}-{digest}"
         n = 2
         while alt in _TOKEN_OWNERS and _TOKEN_OWNERS[alt] != raw_s:
-            alt = f"{token[:36].rstrip('-')}-{digest}-{n}"
+            # Keep the alt token inside the monitor's 47-char cap even
+            # for large n (a longer token would be rejected outright).
+            base_len = max(1, 47 - len(digest) - len(str(n)) - 2)
+            alt = f"{token[:base_len].rstrip('-')}-{digest}-{n}"
             n += 1
         if len(_TOKEN_OWNERS) < _TOKEN_REGISTRY_MAX:
             _TOKEN_OWNERS[alt] = raw_s
@@ -310,6 +313,10 @@ class QnxBridge:
                         transitions.append(("board", sid))
                     elif previous == "boarded" and status in ("waiting", "absent"):
                         transitions.append(("alight", sid))
+                    elif status == "absent":
+                        transitions.append(("absent", sid))
+                    elif previous == "absent" and status == "waiting":
+                        transitions.append(("expected", sid))
         # The synced roster is authoritative: a student removed from it
         # must not stay in tracker_status forever, or every later route
         # re-registers them EXPECTED and fires a false NEVER_BOARDED.
@@ -324,15 +331,18 @@ class QnxBridge:
         for op, sid in transitions:
             if op == "board":
                 self._board(bus_id, sid)
-            else:
+            elif op == "alight":
                 self._alight(bus_id, sid)
+            elif op == "absent":
+                self._sync_absent(bus_id, sid)
+            else:
+                self._sync_expected(bus_id, sid)
         # Students who join the roster after the route started must
         # still register as EXPECTED, or NEVER_BOARDED misses them.
         if bus["active"]:
             missing = [
-                sid for sid, st in bus["tracker_status"].items()
-                if sid not in bus["students"] and sid not in bus["absent"]
-                and st != "absent"
+                sid for sid in bus["tracker_status"]
+                if sid not in bus["students"]
             ]
             if missing:
                 try:
@@ -344,10 +354,14 @@ class QnxBridge:
                              if l.startswith("OK ") and len(l.split()) >= 3),
                             None,
                         )
-                        if state in ("EXPECTED", "ONBOARD", "ALIGHTED"):
+                        if state in ("EXPECTED", "ONBOARD", "ALIGHTED", "ABSENT"):
                             bus["students"][sid] = state
                         else:
                             self.log(f"late ADDSTUDENT {sid} rejected: {block}")
+                    for sid in missing:
+                        if (sid in bus["absent"]
+                                and bus["students"].get(sid) == "EXPECTED"):
+                            self._sync_absent(bus_id, sid)
                     # A late-registered student the tracker already holds
                     # as boarded must BOARD, not sit EXPECTED (which would
                     # report NEVER_BOARDED for a child on the bus).
@@ -391,6 +405,10 @@ class QnxBridge:
                     self._alight(bus_id, sid)
                 elif op == "end":
                     self._end_route(bus_id)
+                elif op == "absent":
+                    self._sync_absent(bus_id, sid)
+                elif op == "expected":
+                    self._sync_expected(bus_id, sid)
             except Exception as exc:
                 # Never let one poisoned item drop the remaining
                 # queued safety events (pending was already cleared).
@@ -401,13 +419,12 @@ class QnxBridge:
         if bus["active"]:
             return True
         commands = [f"STARTROUTE {bus['route_id']}"]
-        roster = [
-            sid
-            for sid in bus["tracker_status"]
-            if sid not in bus["absent"]
-        ]
+        roster = list(bus["tracker_status"])
         for sid in roster:
             commands.append(f"ADDSTUDENT {sid}")
+        absent_roster = [sid for sid in roster if sid in bus["absent"]]
+        for sid in absent_roster:
+            commands.append(f"MARKABSENT {sid}")
         try:
             blocks = self.client.run(commands)
         except MonitorUnavailable as exc:
@@ -444,12 +461,77 @@ class QnxBridge:
                  if l.startswith("OK ") and len(l.split()) >= 3),
                 None,
             )
-            if state in ("EXPECTED", "ONBOARD", "ALIGHTED"):
+            if state in ("EXPECTED", "ONBOARD", "ALIGHTED", "ABSENT"):
                 bus["students"][sid] = state
             else:
                 self.log(f"ADDSTUDENT {sid} rejected at route start: {block}")
+        for sid, block in zip(absent_roster, blocks[1 + len(roster):]):
+            if any(l.startswith(f"OK ABSENT {sid}") for l in block):
+                bus["students"][sid] = "ABSENT"
+            else:
+                self.log(f"MARKABSENT {sid} rejected at route start: {block}")
         self.log(f"route {bus['route_id']} started, roster {roster}")
         return True
+
+    def _sync_absent(self, bus_id: str, sid: str) -> None:
+        bus = self._bus(bus_id)
+        bus["absent"].add(sid)
+        if not bus["active"]:
+            return   # route start registers + marks absent students
+        if self._has_pending(bus_id, sid):
+            self._queue("absent", bus_id, sid)
+            return
+        if bus["students"].get(sid) in ("ABSENT", "ONBOARD", "ALIGHTED"):
+            return   # monitor rejects absent while onboard/alighted
+        try:
+            blocks = self.client.run([f"MARKABSENT {sid}"])
+        except MonitorUnavailable as exc:
+            self.connected = False
+            self._queue("absent", bus_id, sid)
+            self.log(f"MARKABSENT {sid} (bus {bus_id}) failed, queued: {exc}")
+            return
+        self.connected = True
+        reply = blocks[0]
+        if any(l.startswith(f"OK ABSENT {sid}") for l in reply):
+            bus["students"][sid] = "ABSENT"
+        elif any("NO_ROUTE" in l for l in reply):
+            bus["active"] = False
+            self._queue("absent", bus_id, sid)
+        else:
+            self.log(f"MARKABSENT {sid} (bus {bus_id}) unexpected reply: {reply}")
+
+    def _sync_expected(self, bus_id: str, sid: str) -> None:
+        # Register (or un-absent) a student on the active route.
+        bus = self._bus(bus_id)
+        bus["absent"].discard(sid)
+        if not bus["active"]:
+            return
+        if self._has_pending(bus_id, sid):
+            self._queue("expected", bus_id, sid)
+            return
+        if bus["students"].get(sid) in ("EXPECTED", "ONBOARD", "ALIGHTED"):
+            return
+        try:
+            blocks = self.client.run([f"ADDSTUDENT {sid}"])
+        except MonitorUnavailable as exc:
+            self.connected = False
+            self._queue("expected", bus_id, sid)
+            self.log(f"ADDSTUDENT {sid} (bus {bus_id}) failed, queued: {exc}")
+            return
+        self.connected = True
+        reply = blocks[0]
+        state = next(
+            (l.split()[1] for l in reply
+             if l.startswith("OK ") and len(l.split()) >= 3),
+            None,
+        )
+        if state in ("EXPECTED", "ONBOARD", "ALIGHTED", "ABSENT"):
+            bus["students"][sid] = state
+        elif any("NO_ROUTE" in l for l in reply):
+            bus["active"] = False
+            self._queue("expected", bus_id, sid)
+        else:
+            self.log(f"ADDSTUDENT {sid} (bus {bus_id}) unexpected reply: {reply}")
 
     def _board(self, bus_id: str, sid: str) -> None:
         bus = self._bus(bus_id)
@@ -476,6 +558,12 @@ class QnxBridge:
             self.log(f"BOARD {sid} (bus {bus_id}) -> monitor OK")
         elif any("ALREADY_ONBOARD" in line for line in reply):
             bus["students"][sid] = "ONBOARD"
+        elif any("NO_ROUTE" in line for line in reply):
+            # Monitor restarted and lost the route: never drop the
+            # boarding event -- requeue it behind a fresh route start.
+            bus["active"] = False
+            self._queue("board", bus_id, sid)
+            self.log(f"BOARD {sid} (bus {bus_id}) NO_ROUTE, queued for route restart")
         else:
             self.log(f"BOARD {sid} (bus {bus_id}) unexpected reply: {reply}")
 
@@ -503,6 +591,10 @@ class QnxBridge:
             self.log(f"ALIGHT {sid} (bus {bus_id}) -> monitor OK")
         elif any("NOT_ONBOARD" in line for line in reply):
             bus["students"][sid] = "ALIGHTED"
+        elif any("NO_ROUTE" in line for line in reply):
+            bus["active"] = False
+            self._queue("alight", bus_id, sid)
+            self.log(f"ALIGHT {sid} (bus {bus_id}) NO_ROUTE, queued for route restart")
         else:
             self.log(f"ALIGHT {sid} (bus {bus_id}) unexpected reply: {reply}")
 
@@ -643,6 +735,13 @@ class QnxBridge:
                         ch for ch in str(payload["name"])[:80]
                         if ch.isprintable()
                     )
+                if bus["active"] and sid not in bus["students"]:
+                    # Added mid-route: register now, or NEVER_BOARDED
+                    # can never fire for this student.
+                    if sid in bus["absent"]:
+                        self._sync_absent(bus_id, sid)
+                    else:
+                        self._sync_expected(bus_id, sid)
                 return
             if not sid_raw:
                 # board_all_stop carries no ids; the fleetState snapshot
@@ -663,13 +762,12 @@ class QnxBridge:
             if status == "boarded":
                 self._board(bus_id, sid)
             elif status == "waiting":
-                self._alight(bus_id, sid)
+                if bus["students"].get(sid) == "ABSENT":
+                    self._sync_expected(bus_id, sid)
+                else:
+                    self._alight(bus_id, sid)
             elif status == "absent":
-                self.log(
-                    f"student {sid} (bus {bus_id}) marked absent in tracker; "
-                    "monitor has no absent state — if not yet boarded it will "
-                    "surface as NEVER_BOARDED at the sweep"
-                )
+                self._sync_absent(bus_id, sid)
         elif endpoint == "/notifications":
             if str(payload.get("type") or "") == "trip_completed":
                 self._end_route(bus_id)
@@ -691,7 +789,9 @@ class QnxBridge:
         parts = route_line.split()
         route_id = parts[1] if len(parts) > 1 else "NONE"
         for bus_id, bus in self.buses.items():
-            if bus["route_id"] == route_id:
+            # ROUTE NONE must also refresh snapshots, or last_status
+            # keeps showing the ended route as ACTIVE forever.
+            if bus["route_id"] == route_id or route_id == "NONE":
                 self.last_status[bus_id] = {
                     "route": route_line,
                     "count": count_line,
@@ -751,10 +851,12 @@ class QnxBridge:
 
         Works on the response dict only; stored tracker state is untouched.
         """
-        if not self.alerts:
+        if not self.alerts or not isinstance(fleet, dict):
             return fleet
         with self.lock:
             for bus_id, entry in fleet.items():
+                if not isinstance(entry, dict):
+                    continue
                 state = entry.get("state")
                 if not isinstance(state, dict):
                     continue

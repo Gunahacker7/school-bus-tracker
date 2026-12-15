@@ -36,7 +36,8 @@ not claim drop-off or door-to-door tracking.
 ```
 
 - **`monitor/bussafe_monitor.c`** — the QNX native service (single file,
-  ~25 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`,
+  ~29 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`
+  (plus `ABSENT`, excluded from the NEVER_BOARDED sweep),
   route lifecycle, the end-of-route sweep, and **persistence**: state is
   written atomically (temp file + rename) to `/data/var/bussafe/state`
   on every state-changing event and reloaded at startup, so a crashed or
@@ -56,21 +57,24 @@ not claim drop-off or door-to-door tracking.
 
 Line-based TCP, guest port **4570** (override: `BUSSAFE_PORT` env or
 argv[1]; state path override: `BUSSAFE_STATE` env or argv[2]).
-On connect the service sends `BUSSAFE 1.1 READY`. Every reply block ends
+On connect the service sends `BUSSAFE 1.2 READY`. Every reply block ends
 with a line containing only `.`.
 
 | Command | Success reply | Notes |
 |---|---|---|
 | `PING` | `OK PONG` | liveness |
 | `STARTROUTE <route_id>` | `OK ROUTE_STARTED <id>` | `ERR ROUTE_ACTIVE` if a route is running |
-| `ADDSTUDENT <student_id>` | `OK <state> <id>` | roster registration; re-adding reports the student's actual current state |
+| `ADDSTUDENT <student_id>` | `OK <state> <id>` | roster registration; re-adding reports the actual current state, and re-adding an ABSENT student returns them to EXPECTED |
+| `MARKABSENT <student_id>` | `OK ABSENT <id>` | marks a student absent (auto-registers); rejected while ONBOARD/ALIGHTED; absent students raise no NEVER_BOARDED |
 | `BOARD <student_id>` | `OK BOARDED <id>` | auto-registers unknown ids (walk-ons); `ERR ALREADY_ONBOARD` on double-board |
 | `ALIGHT <student_id>` | `OK ALIGHTED <id>` | `ERR NOT_ONBOARD` / `ERR UNKNOWN_STUDENT` guards |
 | `STATUS` | `ROUTE …` + `COUNT …` + one `STUDENT …` line each | full snapshot |
 | `ENDROUTE` | `OK ROUTE_ENDED <id>` + `ALERT …` lines + `ALERTS <n>` | runs the safety sweep |
 | `QUIT` | `OK BYE` | closes the connection |
 
-Errors are `ERR <CODE> <message>`. Arity is strict: extra trailing
+A state-changing reply also carries `WARN STATE_NOT_PERSISTED` if the
+state-file save failed, so the client never believes an event is
+crash-safe when it is not. Errors are `ERR <CODE> <message>`. Arity is strict: extra trailing
 tokens (e.g. `ENDROUTE later`) are `ERR BADARG`, never silently ignored. Malformed input — empty lines,
 garbage, oversized lines, binary bytes — always gets a clean error
 reply; the service never crashes or hangs on bad input (proven by the
@@ -113,7 +117,7 @@ mkdir -p /data/var/bussafe
 Smoke test from the host:
 
 ```sh
-python3 tests/test_client.py            # 17-check protocol suite
+python3 tests/test_client.py            # 20-check protocol suite
 ```
 
 ## Run the tests
@@ -124,9 +128,9 @@ build instead. `bridge_test.py` talks to the tracker HTTP API.
 
 | Suite | What it proves | Expected |
 |---|---|---|
-| `tests/test_client.py` | Full protocol: lifecycle, guards (double-board, alight-without-board, unknown student), the alert sweep | **17/17** |
+| `tests/test_client.py` | Full protocol: lifecycle, guards (double-board, alight-without-board, unknown student), absent handling, the alert sweep, cleared STATUS after ENDROUTE | **20/20** |
 | `tests/restart_test.py` | Persistence: build a route, snapshot `STATUS`, then restart the monitor (in our runs it was SIGKILLed mid-route) and compare — the recovered `STATUS` must match line for line, and the sweep on the recovered state must be correct | **13/13** (8 + 5) |
-| `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **23/23** |
+| `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **25/25** |
 | `tests/bridge_test.py` | End-to-end integration: drives the School Bus Tracker through its own HTTP API (check in 2, check out 1, complete the trip) and verifies the monitor-side effects and the alerts in the tracker feed. Needs the tracker running with the bridge enabled | **9/9** |
 
 `restart_test.py` expects to control the monitor process for the kill /
@@ -134,9 +138,11 @@ restart cycle — see the header comment in the file for its exact usage.
 
 Verified in QNX 8.0 under QEMU (monitor v1.1): **17/17 + 13/13 +
 robustness 19/19 + 9/9, bridge-down resilience 5/5**, corrupt-state
-recovery. Robustness suite has since grown to **23/23**, re-verified
-on the host build via `make test` (same C source, `-Wall -Wextra`
-clean); QNX re-run of the 4 added checks is pending.
+recovery. The suites have since grown (protocol **20/20**, robustness
+**25/25**, monitor v1.2 with ABSENT state), re-verified on the host
+build via `make test` plus a host SIGKILL/restart cycle (13/13, same
+C source, `-Wall -Wextra` clean); QNX re-run of the added checks is
+pending.
 
 ## The demo
 
@@ -166,10 +172,10 @@ the real system running.
   passing / resource managers / real-time scheduling yet. That is the
   stated next step, not a hidden gap.
 - **Known limits:** single-client sequential model (one bus/route at a
-  time), unauthenticated TCP (trusted LAN only, see Security below),
-  no absent state in the monitor (bridge tracks absent tracker-side;
-  a student marked absent after EXPECTED can raise NEVER_BOARDED),
-  STATUS after ENDROUTE still lists the ended route's students.
+  time) and unauthenticated TCP (trusted LAN only, see Security
+  below). ENDROUTE reply-loss is not idempotent: if the sweep reply
+  is lost in transit, a retry gets `ERR NO_ROUTE` and the bridge
+  raises a manual-check alert instead of the captured sweep.
 
 ## License
 
@@ -188,7 +194,7 @@ author's earlier project (also MIT).
 - **Pre-existing:** the School Bus Tracker web app in the repo root
   (earlier project, MIT) — BusSafe integrates with it, it is not claimed
   as new QNX work.
-- **Proof pointers:** test table above (17/17 + 13/13 + 23/23 host / 19/19 QNX + 9/9,
+- **Proof pointers:** test table above (20/20 + 13/13 + 25/25 host / 17/17 + 19/19 QNX v1.1 + 9/9,
   bridge-down 5/5), demo video above, Devpost:
   https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
 
@@ -208,6 +214,6 @@ author's earlier project (also MIT).
   owner-only permissions (0600, symlink-safe temp creation), corrupt
   state is logged and ignored (never blocks startup), and
   malformed/oversized/binary/control-byte input is rejected without
-  executing (robustness suite 23/23 host, 19/19 in QNX). IDs are restricted to a
+  executing (robustness suite 25/25 host, 19/19 in QNX v1.1). IDs are restricted to a
   log-safe charset, so they cannot inject terminal escapes or forge
   log/state lines.

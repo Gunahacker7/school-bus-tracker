@@ -168,6 +168,10 @@ def main():
               has(c.cmd("BOARD \x1b[31mEVIL"), "ERR BADARG"))
         check("slash student id rejected",
               has(c.cmd("BOARD ../etc"), "ERR BADARG"))
+        check("escape-sequence MARKABSENT id rejected",
+              has(c.cmd("MARKABSENT \x1b[31mEVIL"), "ERR BADARG"))
+        check("MARKABSENT extra argument rejected",
+              has(c.cmd("MARKABSENT S1 junk"), "ERR BADARG"))
     except Exception as e:  # noqa: BLE001
         check("security edge cases", False, repr(e))
     c.close()

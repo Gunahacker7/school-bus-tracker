@@ -5,7 +5,8 @@
  * School Bus Tracker (QNX edition, "BusSafe QNX"):
  *
  *   - route session lifecycle (STARTROUTE / ENDROUTE)
- *   - per-student state tracking: EXPECTED -> ONBOARD -> ALIGHTED
+ *   - per-student state tracking: EXPECTED -> ONBOARD -> ALIGHTED,
+ *     plus ABSENT (marked absent: excluded from the NEVER_BOARDED sweep)
  *   - alert generation at ENDROUTE:
  *       ALERT STILL_ONBOARD  <id>  student boarded but never alighted
  *       ALERT NEVER_BOARDED  <id>  expected student never boarded
@@ -26,7 +27,10 @@
  * Commands:
  *   PING                      -> OK PONG
  *   STARTROUTE <route_id>     -> OK ROUTE_STARTED <route_id>
- *   ADDSTUDENT <student_id>   -> OK <state> <student_id>      (roster, pre-boarding)
+ *   ADDSTUDENT <student_id>   -> OK <state> <student_id>      (roster, pre-boarding;
+ *                                re-adding an ABSENT student returns them to EXPECTED)
+ *   MARKABSENT <student_id>   -> OK ABSENT <student_id>       (auto-registers if unknown;
+ *                                rejected while ONBOARD/ALIGHTED)
  *   BOARD <student_id>        -> OK BOARDED <student_id>      (auto-registers if unknown)
  *   ALIGHT <student_id>       -> OK ALIGHTED <student_id>
  *   STATUS                    -> ROUTE/STUDENT/COUNT lines
@@ -64,7 +68,7 @@
 #define ID_LEN         48
 #define LINE_LEN       256
 
-typedef enum { ST_EXPECTED = 0, ST_ONBOARD = 1, ST_ALIGHTED = 2 } student_state_t;
+typedef enum { ST_EXPECTED = 0, ST_ONBOARD = 1, ST_ALIGHTED = 2, ST_ABSENT = 3 } student_state_t;
 
 typedef struct {
     char id[ID_LEN];
@@ -107,6 +111,7 @@ static const char *state_name(student_state_t s)
     switch (s) {
         case ST_ONBOARD:  return "ONBOARD";
         case ST_ALIGHTED: return "ALIGHTED";
+        case ST_ABSENT:   return "ABSENT";
         default:          return "EXPECTED";
     }
 }
@@ -117,7 +122,8 @@ static const char *state_name(student_state_t s)
 static int valid_id(const char *id)
 {
     size_t i, len = strlen(id);
-    if (len == 0 || len >= ID_LEN || strcmp(id, "-") == 0) return 0;
+    if (len == 0 || len >= ID_LEN || strcmp(id, "-") == 0 ||
+        strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return 0;
     for (i = 0; i < len; i++) {
         char c = id[i];
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -160,9 +166,10 @@ static void log_event(const char *fmt, const char *a, const char *b)
 }
 
 /* Save the full session state atomically (temp file + rename), so a
- * crash mid-write can never leave a torn state file behind. A failed
- * save is logged but never breaks the command path. */
-static void save_state(void)
+ * crash mid-write can never leave a torn state file behind. Returns
+ * 1 on success; a failed save is logged and surfaced to the client
+ * as a WARN line, but never breaks the command path. */
+static int save_state(void)
 {
     char tmp_path[300];
     FILE *f;
@@ -179,7 +186,7 @@ static void save_state(void)
     }
     if (!f) {
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
-        return;
+        return 0;
     }
     fprintf(f, "%s\n", STATE_MAGIC);
     fprintf(f, "ROUTE_ACTIVE %d\n", g_route_active);
@@ -197,11 +204,11 @@ static void save_state(void)
     if (ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0) {
         fclose(f);
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
-        return;
+        return 0;
     }
     if (fclose(f) != 0 || rename(tmp_path, g_state_path) != 0) {
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
-        return;
+        return 0;
     }
     {
         char dir[256];
@@ -214,6 +221,7 @@ static void save_state(void)
         dfd = open(slash ? dir : ".", O_RDONLY);
         if (dfd >= 0) { fsync(dfd); close(dfd); }
     }
+    return 1;
 }
 
 /* Load state saved by a previous run. Missing file = fresh start;
@@ -244,6 +252,7 @@ static void load_state(void)
     {
     int saw_end = 0;
     int bad = 0;
+    int seen_active = 0, seen_route_id = 0, seen_alerts = 0;
     while (fgets(line, sizeof(line), f)) {
         char id[ID_LEN];
         int st;
@@ -256,28 +265,42 @@ static void load_state(void)
          * child from the safety sweep. Unknown lines stay ignored
          * for forward compatibility. */
         if (strncmp(line, "ROUTE_ACTIVE", 12) == 0) {
-            if (sscanf(line, "ROUTE_ACTIVE %d", &g_route_active) != 1 ||
+            char extra_c;
+            if (seen_active ||
+                sscanf(line, "ROUTE_ACTIVE %d %c", &g_route_active, &extra_c) != 1 ||
                 (g_route_active != 0 && g_route_active != 1)) { bad = 1; break; }
+            seen_active = 1;
             continue;
         }
         if (strncmp(line, "ROUTE_ID", 8) == 0) {
-            if (sscanf(line, "ROUTE_ID %47s", id) != 1 ||
+            char extra_c;
+            if (seen_route_id ||
+                sscanf(line, "ROUTE_ID %47s %c", id, &extra_c) != 1 ||
                 (strcmp(id, "-") != 0 && !valid_id(id))) { bad = 1; break; }
+            seen_route_id = 1;
             if (strcmp(id, "-") != 0)
                 snprintf(g_route_id, ID_LEN, "%s", id);
             continue;
         }
         if (strncmp(line, "ALERTS", 6) == 0) {
-            if (sscanf(line, "ALERTS %d", &g_alert_count) != 1 ||
+            char extra_c;
+            if (seen_alerts ||
+                sscanf(line, "ALERTS %d %c", &g_alert_count, &extra_c) != 1 ||
                 g_alert_count < 0 || g_alert_count > MAX_STUDENTS) { bad = 1; break; }
+            seen_alerts = 1;
             continue;
         }
         line[strcspn(line, "\r\n")] = '\0';
         if (strcmp(line, "END") == 0) { saw_end = 1; break; }
         if (strncmp(line, "STUDENT", 7) == 0) {
-            if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) != 4 ||
-                st < 0 || st > 2 || !valid_id(id) ||
+            char extra_c;
+            if (sscanf(line, "STUDENT %47s %d %lld %lld %c",
+                       id, &st, &bt, &at, &extra_c) != 4 ||
+                st < 0 || st > 3 || !valid_id(id) ||
                 bt < 0 || at < 0 || bt > 4102444800LL || at > 4102444800LL ||
+                (at != 0 && at < bt) ||
+                ((st == ST_EXPECTED || st == ST_ABSENT) && (bt != 0 || at != 0)) ||
+                (st == ST_ONBOARD && at != 0) ||
                 find_student(id)) { bad = 1; break; }
             s = add_student(id);
             if (!s) { bad = 1; break; }
@@ -323,6 +346,7 @@ static void send_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
         ssize_t w = send(fd, buf, len, 0);
+        if (w == 0) return;   /* never spin on a zero-length write */
         if (w < 0) {
             if (errno == EINTR && !g_stop) continue;
             return;
@@ -340,6 +364,15 @@ static void reply_line(int fd, const char *line)
 }
 static void reply_end(int fd) { send_all(fd, ".\n", 2); }
 static void reply1(int fd, const char *line) { reply_line(fd, line); reply_end(fd); }
+/* State-changing reply: a failed persistence save must be visible to
+ * the client, not only in the service log -- otherwise the client
+ * believes a safety event is crash-safe when it is not. */
+static void reply1_saved(int fd, const char *line, int saved)
+{
+    reply_line(fd, line);
+    if (!saved) reply_line(fd, "WARN STATE_NOT_PERSISTED");
+    reply_end(fd);
+}
 
 /* Returns 1 if the connection should close (QUIT). */
 static int handle_command(int fd, char *line)
@@ -354,6 +387,7 @@ static int handle_command(int fd, char *line)
     if (n >= 3 && (strcasecmp(cmd, "PING") == 0 ||
                    strcasecmp(cmd, "STARTROUTE") == 0 ||
                    strcasecmp(cmd, "ADDSTUDENT") == 0 ||
+                   strcasecmp(cmd, "MARKABSENT") == 0 ||
                    strcasecmp(cmd, "BOARD") == 0 ||
                    strcasecmp(cmd, "ALIGHT") == 0 ||
                    strcasecmp(cmd, "STATUS") == 0 ||
@@ -376,6 +410,7 @@ static int handle_command(int fd, char *line)
     if (n >= 2 && !valid_id(arg) &&
         (strcasecmp(cmd, "STARTROUTE") == 0 ||
          strcasecmp(cmd, "ADDSTUDENT") == 0 ||
+                   strcasecmp(cmd, "MARKABSENT") == 0 ||
          strcasecmp(cmd, "BOARD") == 0 ||
          strcasecmp(cmd, "ALIGHT") == 0)) {
         reply1(fd, "ERR BADARG id too long, reserved or bad charset");
@@ -394,24 +429,58 @@ static int handle_command(int fd, char *line)
         strncpy(g_route_id, arg, ID_LEN - 1);
         g_route_id[ID_LEN - 1] = '\0';
         g_route_active = 1;
-        save_state();
-        log_event("ROUTE_START", g_route_id, NULL);
-        snprintf(out, sizeof(out), "OK ROUTE_STARTED %s", g_route_id);
-        reply1(fd, out);
+        {
+            int saved = save_state();
+            log_event("ROUTE_START", g_route_id, NULL);
+            snprintf(out, sizeof(out), "OK ROUTE_STARTED %s", g_route_id);
+            reply1_saved(fd, out, saved);
+        }
     }
     else if (strcasecmp(cmd, "ADDSTUDENT") == 0) {
         student_t *s;
+        int saved = 1;
         if (n < 2) { reply1(fd, "ERR BADARG ADDSTUDENT needs a student id"); return 0; }
         if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return 0; }
         s = find_student(arg);
         if (!s) {
             s = add_student(arg);
-            if (s) save_state();
+            if (s) saved = save_state();
+        } else if (s->state == ST_ABSENT) {
+            /* Re-adding an absent student means they are expected
+             * again (absent -> waiting in the tracker). */
+            s->state = ST_EXPECTED;
+            saved = save_state();
         }
         if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
         log_event(state_name(s->state), s->id, NULL);
         snprintf(out, sizeof(out), "OK %s %s", state_name(s->state), s->id);
-        reply1(fd, out);
+        reply1_saved(fd, out, saved);
+    }
+    else if (strcasecmp(cmd, "MARKABSENT") == 0) {
+        student_t *s;
+        int saved = 1;
+        if (n < 2) { reply1(fd, "ERR BADARG MARKABSENT needs a student id"); return 0; }
+        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return 0; }
+        s = find_student(arg);
+        if (!s) s = add_student(arg);   /* absent before roster sync */
+        if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
+        if (s->state == ST_ONBOARD) {
+            snprintf(out, sizeof(out), "ERR ALREADY_ONBOARD %s", s->id);
+            reply1(fd, out);
+            return 0;
+        }
+        if (s->state == ST_ALIGHTED) {
+            snprintf(out, sizeof(out), "ERR ALREADY_ALIGHTED %s", s->id);
+            reply1(fd, out);
+            return 0;
+        }
+        if (s->state != ST_ABSENT) {
+            s->state = ST_ABSENT;
+            saved = save_state();
+        }
+        log_event("ABSENT", s->id, NULL);
+        snprintf(out, sizeof(out), "OK ABSENT %s", s->id);
+        reply1_saved(fd, out, saved);
     }
     else if (strcasecmp(cmd, "BOARD") == 0) {
         student_t *s;
@@ -428,10 +497,12 @@ static int handle_command(int fd, char *line)
         s->state = ST_ONBOARD;
         s->board_time = time(NULL);
         s->alight_time = 0;   /* re-boarding clears the old alight */
-        save_state();
-        log_event("BOARDED", s->id, NULL);
-        snprintf(out, sizeof(out), "OK BOARDED %s", s->id);
-        reply1(fd, out);
+        {
+            int saved = save_state();
+            log_event("BOARDED", s->id, NULL);
+            snprintf(out, sizeof(out), "OK BOARDED %s", s->id);
+            reply1_saved(fd, out, saved);
+        }
     }
     else if (strcasecmp(cmd, "ALIGHT") == 0) {
         student_t *s;
@@ -450,16 +521,19 @@ static int handle_command(int fd, char *line)
         }
         s->state = ST_ALIGHTED;
         s->alight_time = time(NULL);
-        save_state();
-        log_event("ALIGHTED", s->id, NULL);
-        snprintf(out, sizeof(out), "OK ALIGHTED %s", s->id);
-        reply1(fd, out);
+        {
+            int saved = save_state();
+            log_event("ALIGHTED", s->id, NULL);
+            snprintf(out, sizeof(out), "OK ALIGHTED %s", s->id);
+            reply1_saved(fd, out, saved);
+        }
     }
     else if (strcasecmp(cmd, "STATUS") == 0) {
-        int i, n_on = 0, n_al = 0, n_ex = 0;
+        int i, n_on = 0, n_al = 0, n_ex = 0, n_ab = 0;
         for (i = 0; i < g_nstudents; i++) {
             if (g_students[i].state == ST_ONBOARD) n_on++;
             else if (g_students[i].state == ST_ALIGHTED) n_al++;
+            else if (g_students[i].state == ST_ABSENT) n_ab++;
             else n_ex++;
         }
         reply_begin(fd);
@@ -469,8 +543,9 @@ static int handle_command(int fd, char *line)
             snprintf(out, sizeof(out), "ROUTE NONE INACTIVE");
         }
         reply_line(fd, out);
-        snprintf(out, sizeof(out), "COUNT TOTAL %d ONBOARD %d ALIGHTED %d EXPECTED %d",
-                 g_nstudents, n_on, n_al, n_ex);
+        snprintf(out, sizeof(out),
+                 "COUNT TOTAL %d ONBOARD %d ALIGHTED %d EXPECTED %d ABSENT %d",
+                 g_nstudents, n_on, n_al, n_ex, n_ab);
         reply_line(fd, out);
         for (i = 0; i < g_nstudents; i++) {
             snprintf(out, sizeof(out), "STUDENT %.47s %s",
@@ -488,10 +563,12 @@ static int handle_command(int fd, char *line)
          * replying before save_state() meant a crash in between
          * resurrected the active route on restart and re-fired alerts. */
         for (i = 0; i < g_nstudents; i++)
-            if (g_students[i].state != ST_ALIGHTED) g_alert_count++;
+            if (g_students[i].state == ST_ONBOARD ||
+                g_students[i].state == ST_EXPECTED) g_alert_count++;
         g_route_active = 0;
         g_route_id[0] = '\0';
-        save_state();
+        {
+            int saved = save_state();
         reply_begin(fd);
         snprintf(out, sizeof(out), "OK ROUTE_ENDED %s", ended_id);
         reply_line(fd, out);
@@ -508,7 +585,16 @@ static int handle_command(int fd, char *line)
         }
         snprintf(out, sizeof(out), "ALERTS %d", g_alert_count);
         reply_line(fd, out);
+        if (!saved) reply_line(fd, "WARN STATE_NOT_PERSISTED");
+        /* The sweep is delivered: clear the ended roster so STATUS
+         * never lists a finished route's students as if current.
+         * (Persisted again before the terminator, so a restart
+         * cannot resurrect the stale roster either.) */
+        g_nstudents = 0;
+        g_alert_count = 0;
+        if (!save_state()) reply_line(fd, "WARN STATE_NOT_PERSISTED");
         reply_end(fd);
+        }
         log_event("ROUTE_END", ended_id, NULL);
     }
     else if (strcasecmp(cmd, "QUIT") == 0) {
@@ -627,7 +713,7 @@ int main(int argc, char **argv)
             setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         }
         log_event("CLIENT_CONNECT", inet_ntoa(caddr.sin_addr), NULL);
-        reply1(client_fd, "BUSSAFE 1.1 READY");
+        reply1(client_fd, "BUSSAFE 1.2 READY");
 
         /* Read byte-wise into lines; simple and robust for this protocol.
          * Cap total connection life: SO_RCVTIMEO alone is per-recv, so a
