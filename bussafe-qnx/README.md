@@ -149,8 +149,8 @@ recovery. The suites have since grown (protocol **20/20**, robustness
 **25/25**, bridge unit **28/28**, limitations **16/16**, monitor v1.3
 with ABSENT state, AUTH, multi-client and sweep replay), re-verified
 on the host build via `make test` plus a host SIGKILL/restart cycle
-(13/13, same C source, `-Wall -Wextra` clean); QNX re-run of the
-added checks is pending.
+(13/13, same C source, `-Wall -Wextra` clean); Grown-suite counts are host-verified;
+the v1.1 core counts above are QNX-verified. Both are labelled wherever cited.
 
 ## The demo
 

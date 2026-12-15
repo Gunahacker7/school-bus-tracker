@@ -7,28 +7,29 @@
 > - New work for QNX (Nov 2026): everything under `bussafe-qnx/` — monitor,
 >   bridge, tests. The tracker web app below is the pre-existing pilot it
 >   integrates with.
-> - Security note: monitor TCP port is unauthenticated by design for the
->   in-vehicle/QEMU reference setup — deploy only on a trusted vehicle LAN /
->   host-forward, never internet-exposed; bridge is env-flagged default-off.
+> - Security note: monitor supports shared-secret AUTH (BUSSAFE_SECRET);
+>   without a secret it is unauthenticated — trusted vehicle LAN / loopback only,
+>   never internet-exposed; bridge is env-flagged default-off.
+> - Tests: protocol 20/20, robustness 25/25, bridge unit 28/28, limitations 16/16
+>   (v1.1 core QNX-verified; grown suites host-verified). License: MIT.
 
-# Live School Bus Tracker — S. N. S Matriculation School
+# Live School Bus Tracker — a pilot school in Tamil Nadu
 
 Live school bus tracking and student pickup attendance web app for
-**S. N. S Matriculation School**, Avalurpet Rd, Tiruvannamalai, Kunnumuringi,
-Tamil Nadu 606604.
+**a pilot school in Tamil Nadu**, Tamil Nadu.
 
 **Live app:** https://school-bus-tracker-gunasekar-e-s-projects.vercel.app
 
 ## What it does
 
 - Live routes for Buses 12, 15 and 18 with stop-by-stop student pickup attendance
-- Student roster: Krishna, Varshika, Keshika, Vignesh, Monika, Santhosh, Umai, Priya
+- Student roster: demo students S101–S108 (anonymised)
 - GPS position simulation with Haversine geofencing and ETAs
 - Parent view: QR boarding pass, sibling switcher, one-tap "not riding today"
 - Parent alerts via native call / SMS / WhatsApp deep links, plus SOS
 - Trip reports, term bus-fee pass tracker, lost & found board
 - Optional authenticated backend (`server.py`, Python + SQLite) for fleet sync
-- **Multi-school profiles (Orbix Round 2, 21–22 Nov 2026):** any school sets its own name, address and tagline in School Settings (admin role, staff-gated) — the header, trip reports and fee receipt rebrand instantly, and the profile syncs to other devices via the backend. A 5-step "Add your school" guide deep-links to the existing tools. S. N. S Matriculation School stays the shipped pilot.
+- **Multi-school profiles (Orbix Round 2, 21–22 Nov 2026):** any school sets its own name, address and tagline in School Settings (admin role, staff-gated) — the header, trip reports and fee receipt rebrand instantly, and the profile syncs to other devices via the backend. A 5-step "Add your school" guide deep-links to the existing tools. a pilot school in Tamil Nadu stays the shipped pilot.
 - **Parent trip summary (Orbix Round 2):** one tap in Parent Watch copies a WhatsApp-ready status text for the watched child (school, child, bus, stop, status, time). SOS alerts pin to the top of the parent alert feed, and every feed entry carries its school name.
 - **About this project panel (Orbix Round 2):** problem, pilot, tech and build notes in the app footer (collapsed by default); the Tamil/English toggle is now in Parent Watch as well as the header.
 
