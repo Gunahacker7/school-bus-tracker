@@ -26,7 +26,7 @@
  * Commands:
  *   PING                      -> OK PONG
  *   STARTROUTE <route_id>     -> OK ROUTE_STARTED <route_id>
- *   ADDSTUDENT <student_id>   -> OK EXPECTED <student_id>     (roster, pre-boarding)
+ *   ADDSTUDENT <student_id>   -> OK <state> <student_id>      (roster, pre-boarding)
  *   BOARD <student_id>        -> OK BOARDED <student_id>      (auto-registers if unknown)
  *   ALIGHT <student_id>       -> OK ALIGHTED <student_id>
  *   STATUS                    -> ROUTE/STUDENT/COUNT lines
@@ -243,32 +243,44 @@ static void load_state(void)
     g_alert_count = 0;
     {
     int saw_end = 0;
+    int bad = 0;
     while (fgets(line, sizeof(line), f)) {
         char id[ID_LEN];
         int st;
         long long bt, at;
         student_t *s;
-        if (sscanf(line, "ROUTE_ACTIVE %d", &g_route_active) == 1) {
-            g_route_active = (g_route_active == 1);
+        /* A recognised record that does not parse cleanly means the
+         * file is corrupt: discarding the whole state (loudly) is
+         * safer than silently dropping that student from the roster
+         * while trusting the rest -- a partial roster can lose a
+         * child from the safety sweep. Unknown lines stay ignored
+         * for forward compatibility. */
+        if (strncmp(line, "ROUTE_ACTIVE", 12) == 0) {
+            if (sscanf(line, "ROUTE_ACTIVE %d", &g_route_active) != 1 ||
+                (g_route_active != 0 && g_route_active != 1)) { bad = 1; break; }
             continue;
         }
-        if (sscanf(line, "ROUTE_ID %47s", id) == 1) {
-            if (strcmp(id, "-") != 0 && valid_id(id))
+        if (strncmp(line, "ROUTE_ID", 8) == 0) {
+            if (sscanf(line, "ROUTE_ID %47s", id) != 1 ||
+                (strcmp(id, "-") != 0 && !valid_id(id))) { bad = 1; break; }
+            if (strcmp(id, "-") != 0)
                 snprintf(g_route_id, ID_LEN, "%s", id);
             continue;
         }
-        if (sscanf(line, "ALERTS %d", &g_alert_count) == 1) {
-            if (g_alert_count < 0 || g_alert_count > MAX_STUDENTS) g_alert_count = 0;
+        if (strncmp(line, "ALERTS", 6) == 0) {
+            if (sscanf(line, "ALERTS %d", &g_alert_count) != 1 ||
+                g_alert_count < 0 || g_alert_count > MAX_STUDENTS) { bad = 1; break; }
             continue;
         }
         line[strcspn(line, "\r\n")] = '\0';
         if (strcmp(line, "END") == 0) { saw_end = 1; break; }
-        if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) == 4) {
-            if (st < 0 || st > 2 || !valid_id(id)) continue;
-            if (bt < 0 || at < 0 || bt > 4102444800LL || at > 4102444800LL) continue;
-            if (find_student(id)) continue;   /* no duplicates */
+        if (strncmp(line, "STUDENT", 7) == 0) {
+            if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) != 4 ||
+                st < 0 || st > 2 || !valid_id(id) ||
+                bt < 0 || at < 0 || bt > 4102444800LL || at > 4102444800LL ||
+                find_student(id)) { bad = 1; break; }
             s = add_student(id);
-            if (!s) break;
+            if (!s) { bad = 1; break; }
             s->state = (student_state_t)st;
             s->board_time = (time_t)bt;
             s->alight_time = (time_t)at;
@@ -276,14 +288,16 @@ static void load_state(void)
         /* unknown lines are ignored (forward-compatible) */
     }
     fclose(f);
-    if (!saw_end) {
+    if (bad || !saw_end) {
         /* Truncated state = partial roster = a child could vanish from
          * the safety sweep. Discard it all and start fresh, loudly. */
         g_nstudents = 0;
         g_route_active = 0;
         g_route_id[0] = '\0';
         g_alert_count = 0;
-        log_event("STATE_LOAD_TRUNCATED_DISCARDED", g_state_path, NULL);
+        log_event(bad ? "STATE_LOAD_CORRUPT_DISCARDED"
+                              : "STATE_LOAD_TRUNCATED_DISCARDED",
+                      g_state_path, NULL);
         return;
     }
     }
