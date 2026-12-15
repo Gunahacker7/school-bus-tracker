@@ -96,7 +96,7 @@ static void ensure_state_dirs(void)
     for (i = 1; i < len; i++) {
         if (tmp[i] == '/') {
             tmp[i] = '\0';
-            mkdir(tmp, 0755);
+            mkdir(tmp, 0700);
             tmp[i] = '/';
         }
     }
@@ -109,6 +109,22 @@ static const char *state_name(student_state_t s)
         case ST_ALIGHTED: return "ALIGHTED";
         default:          return "EXPECTED";
     }
+}
+
+/* IDs are echoed into logs, STATUS and the state file: restrict them to
+ * a log/terminal-safe charset so an id can never inject ANSI escapes or
+ * forge log/state lines. Bridge tokens already fit this set. */
+static int valid_id(const char *id)
+{
+    size_t i, len = strlen(id);
+    if (len == 0 || len >= ID_LEN || strcmp(id, "-") == 0) return 0;
+    for (i = 0; i < len; i++) {
+        char c = id[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
 }
 
 static student_t *find_student(const char *id)
@@ -153,7 +169,14 @@ static void save_state(void)
     int i;
     ensure_state_dirs();
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_state_path);
-    f = fopen(tmp_path, "w");
+    /* Predictable tmp path: never follow a pre-planted symlink (that
+     * would truncate its target) and keep student ids owner-only. */
+    unlink(tmp_path);
+    {
+        int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        f = (tfd >= 0) ? fdopen(tfd, "w") : NULL;
+        if (!f && tfd >= 0) close(tfd);
+    }
     if (!f) {
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
         return;
@@ -230,18 +253,19 @@ static void load_state(void)
             continue;
         }
         if (sscanf(line, "ROUTE_ID %47s", id) == 1) {
-            if (strcmp(id, "-") != 0)
+            if (strcmp(id, "-") != 0 && valid_id(id))
                 snprintf(g_route_id, ID_LEN, "%s", id);
             continue;
         }
         if (sscanf(line, "ALERTS %d", &g_alert_count) == 1) {
-            if (g_alert_count < 0) g_alert_count = 0;
+            if (g_alert_count < 0 || g_alert_count > MAX_STUDENTS) g_alert_count = 0;
             continue;
         }
         line[strcspn(line, "\r\n")] = '\0';
         if (strcmp(line, "END") == 0) { saw_end = 1; break; }
         if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) == 4) {
-            if (st < 0 || st > 2) continue;
+            if (st < 0 || st > 2 || !valid_id(id)) continue;
+            if (bt < 0 || at < 0 || bt > 4102444800LL || at > 4102444800LL) continue;
             if (find_student(id)) continue;   /* no duplicates */
             s = add_student(id);
             if (!s) break;
@@ -335,12 +359,12 @@ static int handle_command(int fd, char *line)
      * 47-char prefix would collapse into one record and one child
      * would vanish from the safety sweep. "-" is the state file's
      * "no route" sentinel, so it is not a valid id either. */
-    if (n >= 2 && (strlen(arg) >= ID_LEN || strcmp(arg, "-") == 0) &&
+    if (n >= 2 && !valid_id(arg) &&
         (strcasecmp(cmd, "STARTROUTE") == 0 ||
          strcasecmp(cmd, "ADDSTUDENT") == 0 ||
          strcasecmp(cmd, "BOARD") == 0 ||
          strcasecmp(cmd, "ALIGHT") == 0)) {
-        reply1(fd, "ERR BADARG id too long or reserved");
+        reply1(fd, "ERR BADARG id too long, reserved or bad charset");
         return 0;
     }
 
@@ -493,17 +517,29 @@ int main(int argc, char **argv)
     struct sockaddr_in addr;
     int opt = 1;
 
-    if (env_port && atoi(env_port) > 0 && atoi(env_port) <= 65535)
-        port = atoi(env_port);
-    if (argc > 1 && atoi(argv[1]) > 0 && atoi(argv[1]) <= 65535)
-        port = atoi(argv[1]);
-    if (env_state && env_state[0]) {
-        strncpy(g_state_path, env_state, sizeof(g_state_path) - 1);
-        g_state_path[sizeof(g_state_path) - 1] = '\0';
+    {
+        /* Strict port parse: atoi("4570junk") silently accepting a
+         * typo'd port would listen somewhere unexpected. */
+        const char *ps = (argc > 1) ? argv[1] : env_port;
+        if (ps && ps[0]) {
+            char *end = NULL;
+            long v = strtol(ps, &end, 10);
+            if (!end || *end != '\0' || v < 1 || v > 65535) {
+                fprintf(stderr, "invalid port: %s\n", ps);
+                return 1;
+            }
+            port = (int)v;
+        }
     }
-    if (argc > 2 && argv[2][0]) {
-        strncpy(g_state_path, argv[2], sizeof(g_state_path) - 1);
-        g_state_path[sizeof(g_state_path) - 1] = '\0';
+    {
+        const char *sp = (argc > 2 && argv[2][0]) ? argv[2] : env_state;
+        if (sp && sp[0]) {
+            if (strlen(sp) >= sizeof(g_state_path)) {
+                fprintf(stderr, "state path too long\n");
+                return 1;
+            }
+            strcpy(g_state_path, sp);
+        }
     }
 
     /* sigaction WITHOUT SA_RESTART: a plain signal() handler lets the
@@ -526,7 +562,20 @@ int main(int argc, char **argv)
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    /* Default all interfaces (QEMU hostfwd reaches the guest IP);
+     * BUSSAFE_BIND=127.0.0.1 restricts the unauthenticated protocol
+     * to loopback for non-QEMU deployments. */
+    {
+        const char *bind_ip = getenv("BUSSAFE_BIND");
+        if (bind_ip && bind_ip[0]) {
+            if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
+                fprintf(stderr, "invalid BUSSAFE_BIND: %s\n", bind_ip);
+                return 1;
+            }
+        } else {
+            addr.sin_addr.s_addr = INADDR_ANY;
+        }
+    }
     addr.sin_port = htons((unsigned short)port);
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -545,6 +594,7 @@ int main(int argc, char **argv)
         socklen_t clen = sizeof(caddr);
         char line[LINE_LEN];
         int pos = 0;
+        int line_overflow = 0, line_bad = 0;
 
         client_fd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
         if (client_fd < 0) {
@@ -580,13 +630,22 @@ int main(int argc, char **argv)
             if (ch == '\n') {
                 line[pos] = '\0';
                 if (pos > 0 && line[pos - 1] == '\r') line[pos - 1] = '\0';
-                /* Empty lines get a clean ERR EMPTY reply (never silence,
-                 * never a crash); overlong lines are truncated at
-                 * LINE_LEN and parsed as their first token(s). */
-                if (handle_command(client_fd, line)) break;   /* QUIT */
-                pos = 0;
-            } else if (pos < LINE_LEN - 1) {
-                line[pos++] = ch;
+                /* Never execute a truncated/control-laden line: padding
+                 * "ENDROUTE" past LINE_LEN used to hide trailing junk
+                 * from strict-arity checks, and an embedded NUL hid
+                 * everything after it from the C parser. */
+                if (line_overflow) {
+                    reply1(client_fd, "ERR BADARG line too long");
+                } else if (line_bad) {
+                    reply1(client_fd, "ERR BADARG control bytes in line");
+                } else if (handle_command(client_fd, line)) break;   /* QUIT */
+                pos = 0; line_overflow = 0; line_bad = 0;
+            } else {
+                unsigned char uc = (unsigned char)ch;
+                if ((uc < 0x20 && ch != '\t' && ch != '\r') || uc == 0x7f)
+                    line_bad = 1;
+                if (pos < LINE_LEN - 1) line[pos++] = ch;
+                else line_overflow = 1;
             }
         }
         }

@@ -123,14 +123,14 @@ All suites talk to the monitor through the QEMU host-forward
 |---|---|---|
 | `tests/test_client.py` | Full protocol: lifecycle, guards (double-board, alight-without-board, unknown student), the alert sweep | **17/17** |
 | `tests/restart_test.py` | Persistence: build a route, snapshot `STATUS`, then restart the monitor (in our runs it was SIGKILLed mid-route) and compare — the recovered `STATUS` must match line for line, and the sweep on the recovered state must be correct | **13/13** (8 + 5) |
-| `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **19/19** |
+| `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **23/23** |
 | `tests/bridge_test.py` | End-to-end integration: drives the School Bus Tracker through its own HTTP API (check in 2, check out 1, complete the trip) and verifies the monitor-side effects and the alerts in the tracker feed. Needs the tracker running with the bridge enabled | **9/9** |
 
 `restart_test.py` expects to control the monitor process for the kill /
 restart cycle — see the header comment in the file for its exact usage.
 
 Verified results from our runs (QNX 8.0 under QEMU, monitor v1.1):
-**17/17 + 13/13 + 19/19 + 9/9, plus bridge-down resilience 5/5** (tracker
+**17/17 + 13/13 + 23/23 + 9/9, plus bridge-down resilience 5/5** (tracker
 fully functional with the monitor stopped) and corrupt-state recovery.
 
 ## The demo
@@ -183,7 +183,7 @@ author's earlier project (also MIT).
 - **Pre-existing:** the School Bus Tracker web app in the repo root
   (earlier project, MIT) — BusSafe integrates with it, it is not claimed
   as new QNX work.
-- **Proof pointers:** test table above (17/17 + 13/13 + 19/19 + 9/9,
+- **Proof pointers:** test table above (17/17 + 13/13 + 23/23 + 9/9,
   bridge-down 5/5), demo video above, Devpost:
   https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
 
@@ -192,11 +192,17 @@ author's earlier project (also MIT).
 - Monitor TCP protocol (port 4570) is **unauthenticated** — a deliberate
   reference-setup trade-off, not an internet service. Mitigation: run it
   only on a trusted in-vehicle LAN or behind the QEMU host-forward
-  (`127.0.0.1:14570`), never expose it publicly; production hardening
-  would add a shared-secret/HMAC handshake + TLS before any wider network.
+  (`127.0.0.1:14570`), never expose it publicly; non-QEMU deployments
+  can set `BUSSAFE_BIND=127.0.0.1` to restrict it to loopback.
+  Production hardening would add a shared-secret/HMAC handshake + TLS
+  before any wider network.
 - Bridge is env-flagged (`BUSSAFE_BRIDGE_ENABLED`, default off) and
   failure-isolated; tracker endpoints it uses stay behind the tracker's
   existing staff-token auth.
-- Monitor runs unprivileged, state file is atomic temp+rename, corrupt
-  state is logged and ignored (never blocks startup), malformed/oversized/
-  binary input gets clean `ERR` replies (robustness suite 19/19).
+- Monitor runs unprivileged, state file is atomic temp+rename with
+  owner-only permissions (0600, symlink-safe temp creation), corrupt
+  state is logged and ignored (never blocks startup), and
+  malformed/oversized/binary/control-byte input is rejected without
+  executing (robustness suite 23/23). IDs are restricted to a
+  log-safe charset, so they cannot inject terminal escapes or forge
+  log/state lines.

@@ -124,8 +124,8 @@ def main():
     try:
         c.send(b"A" * 5000 + b"\n")
         block = c.read_block()
-        check("oversized 5000-char line -> ERR UNKNOWN_COMMAND",
-              has(block, "ERR UNKNOWN_COMMAND"))
+        check("oversized 5000-char line -> ERR BADARG (never executed)",
+              has(block, "ERR BADARG"))
         check("same connection still serves PING after oversized line",
               has(c.cmd("PING"), "OK PONG"))
     except Exception as e:  # noqa: BLE001
@@ -155,6 +155,22 @@ def main():
     except Exception as e:  # noqa: BLE001
         check("rapid connect/disconnect x20", False, repr(e))
     check("rapid connect/disconnect x20", ok_cycles == 20, f"{ok_cycles}/20 greetings")
+
+    # 11b. Security edges: hidden junk / NUL / escape ids never execute.
+    c = Conn()
+    try:
+        c.send(b"ENDROUTE" + b" " * 300 + b"later\n")
+        check("padded ENDROUTE with hidden junk rejected",
+              has(c.read_block(), "ERR BADARG"))
+        c.send(b"ENDROUTE\x00junk\n")
+        check("NUL-hidden junk rejected", has(c.read_block(), "ERR BADARG"))
+        check("escape-sequence student id rejected",
+              has(c.cmd("BOARD \x1b[31mEVIL"), "ERR BADARG"))
+        check("slash student id rejected",
+              has(c.cmd("BOARD ../etc"), "ERR BADARG"))
+    except Exception as e:  # noqa: BLE001
+        check("security edge cases", False, repr(e))
+    c.close()
 
     # 12. Full normal session afterwards: service fully functional.
     try:
