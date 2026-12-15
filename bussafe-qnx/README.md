@@ -36,7 +36,7 @@ not claim drop-off or door-to-door tracking.
 ```
 
 - **`monitor/bussafe_monitor.c`** — the QNX native service (single file,
-  ~20 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`,
+  ~25 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`,
   route lifecycle, the end-of-route sweep, and **persistence**: state is
   written atomically (temp file + rename) to `/data/var/bussafe/state`
   on every state-changing event and reloaded at startup, so a crashed or
@@ -87,6 +87,8 @@ qcc -V gcc_ntox86_64 -Wall -Wextra -o bussafe_monitor monitor/bussafe_monitor.c 
 ```
 
 (`-lsocket` is required on QNX for the socket API.)
+Or use the Makefile: `make qnx` (SDP build) / `make test` (host build +
+protocol and robustness suites on Linux, no QNX needed).
 
 ## Run (QEMU reference setup)
 
@@ -116,8 +118,9 @@ python3 tests/test_client.py            # 17-check protocol suite
 
 ## Run the tests
 
-All suites talk to the monitor through the QEMU host-forward
-(`127.0.0.1:14570` → guest `:4570`) and print PASS/FAIL per check.
+Protocol suites default to the QEMU host-forward (`127.0.0.1:14570` →
+guest `:4570`); `make test` runs protocol + robustness against a host
+build instead. `bridge_test.py` talks to the tracker HTTP API.
 
 | Suite | What it proves | Expected |
 |---|---|---|
@@ -129,9 +132,11 @@ All suites talk to the monitor through the QEMU host-forward
 `restart_test.py` expects to control the monitor process for the kill /
 restart cycle — see the header comment in the file for its exact usage.
 
-Verified results from our runs (QNX 8.0 under QEMU, monitor v1.1):
-**17/17 + 13/13 + 23/23 + 9/9, plus bridge-down resilience 5/5** (tracker
-fully functional with the monitor stopped) and corrupt-state recovery.
+Verified in QNX 8.0 under QEMU (monitor v1.1): **17/17 + 13/13 +
+robustness 19/19 + 9/9, bridge-down resilience 5/5**, corrupt-state
+recovery. Robustness suite has since grown to **23/23**, re-verified
+on the host build via `make test` (same C source, `-Wall -Wextra`
+clean); QNX re-run of the 4 added checks is pending.
 
 ## The demo
 
@@ -183,7 +188,7 @@ author's earlier project (also MIT).
 - **Pre-existing:** the School Bus Tracker web app in the repo root
   (earlier project, MIT) — BusSafe integrates with it, it is not claimed
   as new QNX work.
-- **Proof pointers:** test table above (17/17 + 13/13 + 23/23 + 9/9,
+- **Proof pointers:** test table above (17/17 + 13/13 + 23/23 host / 19/19 QNX + 9/9,
   bridge-down 5/5), demo video above, Devpost:
   https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
 
@@ -203,6 +208,6 @@ author's earlier project (also MIT).
   owner-only permissions (0600, symlink-safe temp creation), corrupt
   state is logged and ignored (never blocks startup), and
   malformed/oversized/binary/control-byte input is rejected without
-  executing (robustness suite 23/23). IDs are restricted to a
+  executing (robustness suite 23/23 host, 19/19 in QNX). IDs are restricted to a
   log-safe charset, so they cannot inject terminal escapes or forge
   log/state lines.
