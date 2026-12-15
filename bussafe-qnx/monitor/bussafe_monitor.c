@@ -41,7 +41,7 @@
  * stdout (service log).
  *
  * Build (QNX SDP 8.0):
- *   qcc -V gcc_ntox86_64 -o bussafe_monitor bussafe_monitor.c
+ *   qcc -V gcc_ntox86_64 -Wall -Wextra -o bussafe_monitor bussafe_monitor.c -lsocket
  */
 
 #include <stdio.h>
@@ -238,7 +238,8 @@ static void load_state(void)
             if (g_alert_count < 0) g_alert_count = 0;
             continue;
         }
-        if (strncmp(line, "END", 3) == 0) { saw_end = 1; break; }
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strcmp(line, "END") == 0) { saw_end = 1; break; }
         if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) == 4) {
             if (st < 0 || st > 2) continue;
             if (find_student(id)) continue;   /* no duplicates */
@@ -261,6 +262,13 @@ static void load_state(void)
         log_event("STATE_LOAD_TRUNCATED_DISCARDED", g_state_path, NULL);
         return;
     }
+    }
+    if (g_route_active && g_route_id[0] == '\0') {
+        /* Active route with no id is corrupt: STATUS/ENDROUTE would
+         * report a blank route. Discard rather than guess. */
+        g_nstudents = 0; g_route_active = 0; g_alert_count = 0;
+        log_event("STATE_LOAD_BAD_ROUTE_DISCARDED", g_state_path, NULL);
+        return;
     }
     if (!g_route_active) g_route_id[0] = '\0';
     g_route_id[ID_LEN - 1] = '\0';
@@ -298,10 +306,31 @@ static void reply1(int fd, const char *line) { reply_line(fd, line); reply_end(f
 /* Returns 1 if the connection should close (QUIT). */
 static int handle_command(int fd, char *line)
 {
-    char cmd[32] = "", arg[128] = "";
+    char cmd[32] = "", arg[128] = "", extra[32] = "";
     char out[LINE_LEN];
-    int n = sscanf(line, "%31s %127s", cmd, arg);
+    int n = sscanf(line, "%31s %127s %31s", cmd, arg, extra);
     if (n <= 0) { reply1(fd, "ERR EMPTY empty command"); return 0; }
+    /* Strict arity: trailing tokens must never be silently ignored --
+     * "ENDROUTE later" or "BOARD STU001 GARBAGE" is malformed input,
+     * not a safety command to execute. */
+    if (n >= 3 && (strcasecmp(cmd, "PING") == 0 ||
+                   strcasecmp(cmd, "STARTROUTE") == 0 ||
+                   strcasecmp(cmd, "ADDSTUDENT") == 0 ||
+                   strcasecmp(cmd, "BOARD") == 0 ||
+                   strcasecmp(cmd, "ALIGHT") == 0 ||
+                   strcasecmp(cmd, "STATUS") == 0 ||
+                   strcasecmp(cmd, "ENDROUTE") == 0 ||
+                   strcasecmp(cmd, "QUIT") == 0)) {
+        reply1(fd, "ERR BADARG unexpected extra argument");
+        return 0;
+    }
+    if (n == 2 && (strcasecmp(cmd, "PING") == 0 ||
+                   strcasecmp(cmd, "STATUS") == 0 ||
+                   strcasecmp(cmd, "ENDROUTE") == 0 ||
+                   strcasecmp(cmd, "QUIT") == 0)) {
+        reply1(fd, "ERR BADARG command takes no argument");
+        return 0;
+    }
     /* Never silently truncate an id: two different students sharing a
      * 47-char prefix would collapse into one record and one child
      * would vanish from the safety sweep. "-" is the state file's
@@ -414,31 +443,35 @@ static int handle_command(int fd, char *line)
     }
     else if (strcasecmp(cmd, "ENDROUTE") == 0) {
         int i;
+        char ended_id[ID_LEN];
         if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route"); return 0; }
+        snprintf(ended_id, sizeof(ended_id), "%s", g_route_id);
+        /* Safety sweep first, persist the ended state, THEN reply:
+         * replying before save_state() meant a crash in between
+         * resurrected the active route on restart and re-fired alerts. */
+        for (i = 0; i < g_nstudents; i++)
+            if (g_students[i].state != ST_ALIGHTED) g_alert_count++;
+        g_route_active = 0;
+        g_route_id[0] = '\0';
+        save_state();
         reply_begin(fd);
-        snprintf(out, sizeof(out), "OK ROUTE_ENDED %s", g_route_id);
+        snprintf(out, sizeof(out), "OK ROUTE_ENDED %s", ended_id);
         reply_line(fd, out);
-        /* Safety sweep: the core check of the whole system. */
         for (i = 0; i < g_nstudents; i++) {
             if (g_students[i].state == ST_ONBOARD) {
                 snprintf(out, sizeof(out), "ALERT STILL_ONBOARD %.47s", g_students[i].id);
                 reply_line(fd, out);
-                log_event("ALERT STILL_ONBOARD", g_students[i].id, g_route_id);
-                g_alert_count++;
+                log_event("ALERT STILL_ONBOARD", g_students[i].id, ended_id);
             } else if (g_students[i].state == ST_EXPECTED) {
                 snprintf(out, sizeof(out), "ALERT NEVER_BOARDED %.47s", g_students[i].id);
                 reply_line(fd, out);
-                log_event("ALERT NEVER_BOARDED", g_students[i].id, g_route_id);
-                g_alert_count++;
+                log_event("ALERT NEVER_BOARDED", g_students[i].id, ended_id);
             }
         }
         snprintf(out, sizeof(out), "ALERTS %d", g_alert_count);
         reply_line(fd, out);
         reply_end(fd);
-        log_event("ROUTE_END", g_route_id, NULL);
-        g_route_active = 0;
-        g_route_id[0] = '\0';
-        save_state();
+        log_event("ROUTE_END", ended_id, NULL);
     }
     else if (strcasecmp(cmd, "QUIT") == 0) {
         reply1(fd, "OK BYE");
@@ -532,10 +565,17 @@ int main(int argc, char **argv)
         log_event("CLIENT_CONNECT", inet_ntoa(caddr.sin_addr), NULL);
         reply1(client_fd, "BUSSAFE 1.1 READY");
 
-        /* Read byte-wise into lines; simple and robust for this protocol. */
+        /* Read byte-wise into lines; simple and robust for this protocol.
+         * Cap total connection life: SO_RCVTIMEO alone is per-recv, so a
+         * drip-feed client (1 byte / 29 s) could hold the single-client
+         * monitor forever. Bridge batches finish in well under 120 s. */
+        {
+        time_t conn_start = time(NULL);
         for (;;) {
             char ch;
-            ssize_t r = recv(client_fd, &ch, 1, 0);
+            ssize_t r;
+            if (time(NULL) - conn_start > 120) break;
+            r = recv(client_fd, &ch, 1, 0);
             if (r <= 0) break;
             if (ch == '\n') {
                 line[pos] = '\0';
@@ -548,6 +588,7 @@ int main(int argc, char **argv)
             } else if (pos < LINE_LEN - 1) {
                 line[pos++] = ch;
             }
+        }
         }
         close(client_fd);
         log_event("CLIENT_DISCONNECT", NULL, NULL);

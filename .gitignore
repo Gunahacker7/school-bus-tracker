@@ -12,3 +12,6 @@ bus_tracker.env
 
 # OS / editor noise
 .DS_Store
+
+# Compiled monitor binary
+bussafe-qnx/bussafe_monitor

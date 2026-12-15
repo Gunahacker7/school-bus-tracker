@@ -133,6 +133,8 @@ school-bus-tracker/
 ├── test_suite.py       # unittest suite: functional + live-server security tests
 ├── requirements.txt    # No third-party dependencies (stdlib only)
 ├── LICENSE             # MIT
+├── bussafe-qnx/         # QNX Global Hackathon: native monitor, bridge, tests
+├── qnx_bridge.py        # Bridge copy used by server.py (identical to bussafe-qnx/bridge/)
 └── bus_tracker.env     # Local secrets — created by set_passcode.py, never committed
 ```
 

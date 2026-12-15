@@ -36,7 +36,7 @@ not claim drop-off or door-to-door tracking.
 ```
 
 - **`monitor/bussafe_monitor.c`** — the QNX native service (single file,
-  ~16 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`,
+  ~20 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`,
   route lifecycle, the end-of-route sweep, and **persistence**: state is
   written atomically (temp file + rename) to `/data/var/bussafe/state`
   on every state-changing event and reloaded at startup, so a crashed or
@@ -63,14 +63,15 @@ with a line containing only `.`.
 |---|---|---|
 | `PING` | `OK PONG` | liveness |
 | `STARTROUTE <route_id>` | `OK ROUTE_STARTED <id>` | `ERR ROUTE_ACTIVE` if a route is running |
-| `ADDSTUDENT <student_id>` | `OK EXPECTED <id>` | roster registration |
-| `BOARD <student_id>` | `OK BOARDED <id>` | `ERR ALREADY_ONBOARD` on double-board |
+| `ADDSTUDENT <student_id>` | `OK <state> <id>` | roster registration; re-adding reports the student's actual current state |
+| `BOARD <student_id>` | `OK BOARDED <id>` | auto-registers unknown ids (walk-ons); `ERR ALREADY_ONBOARD` on double-board |
 | `ALIGHT <student_id>` | `OK ALIGHTED <id>` | `ERR NOT_ONBOARD` / `ERR UNKNOWN_STUDENT` guards |
 | `STATUS` | `ROUTE …` + `COUNT …` + one `STUDENT …` line each | full snapshot |
 | `ENDROUTE` | `OK ROUTE_ENDED <id>` + `ALERT …` lines + `ALERTS <n>` | runs the safety sweep |
 | `QUIT` | `OK BYE` | closes the connection |
 
-Errors are `ERR <CODE> <message>`. Malformed input — empty lines,
+Errors are `ERR <CODE> <message>`. Arity is strict: extra trailing
+tokens (e.g. `ENDROUTE later`) are `ERR BADARG`, never silently ignored. Malformed input — empty lines,
 garbage, oversized lines, binary bytes — always gets a clean error
 reply; the service never crashes or hangs on bad input (proven by the
 robustness suite below).
@@ -134,7 +135,7 @@ fully functional with the monitor stopped) and corrupt-state recovery.
 
 ## The demo
 
-**Watch the demo video (1:27, unlisted):**
+**Watch the demo video (1:27, public):**
 https://www.youtube.com/watch?v=jlcmSMxtBw8
 — on the author's tech channel:
 https://www.youtube.com/channel/UCyvAavfB1xugxCh0ynjrRrA
@@ -146,6 +147,24 @@ sweep firing `ALERT STILL_ONBOARD` for the student who never checked
 out, visible in both the QNX monitor log and the tracker's alert feed.
 Nothing in the demo is mocked; the UI, bridge, monitor and alerts are
 the real system running.
+
+![BusSafe QNX demo frame — tracker assumes every boarded child arrived](https://img.youtube.com/vi/jlcmSMxtBw8/maxresdefault.jpg)
+
+## Why QNX, and honest limitations
+
+- **Why QNX:** the monitor is a small native C service for QNX 8.0's
+  microkernel environment — deterministic, restartable, and independent
+  of the web tracker, so a tracker/browser failure cannot lose the
+  boarding state. Atomic state persistence + SIGKILL/restart recovery
+  (13/13) is the safety-critical property QNX deployment gives us.
+- **Not yet QNX-idiomatic:** it uses POSIX sockets, not QNX message
+  passing / resource managers / real-time scheduling yet. That is the
+  stated next step, not a hidden gap.
+- **Known limits:** single-client sequential model (one bus/route at a
+  time), unauthenticated TCP (trusted LAN only, see Security below),
+  no absent state in the monitor (bridge tracks absent tracker-side;
+  a student marked absent after EXPECTED can raise NEVER_BOARDED),
+  STATUS after ENDROUTE still lists the ended route's students.
 
 ## License
 
