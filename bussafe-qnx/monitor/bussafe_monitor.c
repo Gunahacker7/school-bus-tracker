@@ -456,12 +456,32 @@ static void load_state(void)
     fflush(stdout);
 }
 
+/* Overall deadline for one reply block: SO_SNDTIMEO alone bounds each
+ * send() call, so a stuck reader could hold the single-threaded loop
+ * for 5 s x ~515 STATUS lines. Cap the whole block at 5 s. */
+static struct timespec g_send_deadline;
+static void send_deadline_reset(void)
+{
+    clock_gettime(CLOCK_MONOTONIC, &g_send_deadline);
+    g_send_deadline.tv_sec += 5;
+}
 /* Send a reply block: lines..., then "." terminator. send() may write
  * partially, so loop until the whole line is out (or the peer is gone). */
 static void send_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
-        ssize_t w = send(fd, buf, len, 0);
+        struct timespec now;
+        struct timeval tv;
+        long remain_ms;
+        ssize_t w;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        remain_ms = (g_send_deadline.tv_sec - now.tv_sec) * 1000L
+                  + (g_send_deadline.tv_nsec - now.tv_nsec) / 1000000L;
+        if (remain_ms <= 0) return;   /* block deadline: drop reply */
+        tv.tv_sec = remain_ms / 1000;
+        tv.tv_usec = (remain_ms % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        w = send(fd, buf, len, 0);
         if (w == 0) return;   /* never spin on a zero-length write */
         if (w < 0) {
             if (errno == EINTR && !g_stop) continue;
@@ -511,7 +531,9 @@ static int handle_command(int fd, char *line, int *authed)
 {
     char cmd[32] = "", arg[160] = "", extra[32] = "";
     char out[LINE_LEN];
-    int n = sscanf(line, "%31s %159s %31s", cmd, arg, extra);
+    int n;
+    send_deadline_reset();
+    n = sscanf(line, "%31s %159s %31s", cmd, arg, extra);
     if (n <= 0) { reply1(fd, "ERR EMPTY empty command"); return 0; }
     /* Strict arity: trailing tokens must never be silently ignored --
      * "ENDROUTE later" or "BOARD STU001 GARBAGE" is malformed input,
@@ -976,6 +998,7 @@ int main(int argc, char **argv)
                         clients[slot].last = now_ts;
                         log_event("CLIENT_CONNECT",
                                   inet_ntoa(caddr.sin_addr), NULL);
+                        send_deadline_reset();
                         reply1(client_fd, g_secret[0]
                                ? "BUSSAFE 1.3 READY AUTH_REQUIRED"
                                : "BUSSAFE 1.3 READY");

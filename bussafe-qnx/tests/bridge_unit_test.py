@@ -211,5 +211,74 @@ finally:
 check("status read bounded while writer holds lock", elapsed < 1.0 and payload["ok"])
 check("alerts read does not block on writer lock", alerts["ok"] is True)
 
+
+# Fresh route restart restores boarded/alighted state (not EXPECTED reset).
+def fresh_script(cmds):
+    out = []
+    for cmd in cmds:
+        verb, _, arg = cmd.partition(" ")
+        if verb == "STARTROUTE":
+            out.append([f"OK ROUTE_STARTED {arg}"])
+        elif verb == "ADDSTUDENT":
+            out.append([f"OK EXPECTED {arg}"])
+        elif verb == "BOARD":
+            out.append([f"OK BOARDED {arg}"])
+        elif verb == "ALIGHT":
+            out.append([f"OK ALIGHTED {arg}"])
+        elif verb == "MARKABSENT":
+            out.append([f"OK ABSENT {arg}"])
+        else:
+            out.append(["OK PONG"])
+    return out
+
+
+b11 = qb.QnxBridge(Fake(fresh_script))
+bus11 = b11._bus("12")
+bus11["tracker_status"] = {"S1": "boarded", "S2": "waiting", "S3": "absent"}
+bus11["students"] = {"S2": "ALIGHTED"}   # prior route state
+bus11["absent"] = {"S3"}
+check("fresh restart succeeds", b11._ensure_route("12") is True)
+check("fresh restart re-BOARDs boarded", bus11["students"].get("S1") == "ONBOARD")
+check("fresh restart restores ALIGHTED", bus11["students"].get("S2") == "ALIGHTED")
+check("fresh restart keeps ABSENT", bus11["students"].get("S3") == "ABSENT")
+
+# Late roster registration must not ADDSTUDENT onto another bus's route.
+b12 = qb.QnxBridge(Fake(lambda cmds: [["ROUTE RTE-99 ACTIVE"]]
+                        if cmds == ["STATUS"] else [["OK EXPECTED X1"]]))
+bus12 = b12._bus("12"); bus12["active"] = True
+b12._ingest_fleet_state("12", {"busStops": [{"roster": [
+    {"id": "X1", "status": "waiting"}]}]})
+check("late roster not added to wrong route",
+      all(not c[0].startswith("ADDSTUDENT") for c in b12.client.calls)
+      and bus12["active"] is False)
+
+# No-show trip: nobody boarded, trip_completed still sweeps NEVER_BOARDED.
+def noshow_script(cmds):
+    out = []
+    for cmd in cmds:
+        verb, _, arg = cmd.partition(" ")
+        if verb == "STARTROUTE":
+            out.append([f"OK ROUTE_STARTED {arg}"])
+        elif verb == "ADDSTUDENT":
+            out.append([f"OK EXPECTED {arg}"])
+        elif verb == "STATUS":
+            out.append(["ROUTE RTE-12 ACTIVE"])
+        elif verb == "ENDROUTE":
+            out.append(["OK ROUTE_ENDED RTE-12",
+                        "ALERT NEVER_BOARDED S1", "ALERTS 1"])
+        else:
+            out.append(["OK PONG"])
+    return out
+
+
+b13 = qb.QnxBridge(Fake(noshow_script))
+bus13 = b13._bus("12")
+bus13["tracker_status"] = {"S1": "waiting"}
+b13._end_route("12")
+check("no-show trip sweeps NEVER_BOARDED",
+      [a["kind"] for a in b13.alerts] == ["NEVER_BOARDED"])
+b13._end_route("12")   # duplicate trip_completed must not re-sweep
+check("duplicate trip_completed does not re-sweep", len(b13.alerts) == 1)
+
 print(f"RESULT: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

@@ -191,8 +191,23 @@ class MonitorClient:
             buf = bytearray()
             deadline = time.monotonic() + min(60.0, 10.0 + len(commands) * 0.05)
             greeting = self._read_block(sock, buf, deadline)
-            if not greeting or not greeting[0].startswith("BUSSAFE"):
+            parts = greeting[0].split() if greeting else []
+            if len(parts) < 3 or parts[0] != "BUSSAFE" or parts[2] != "READY":
                 raise MonitorUnavailable(f"bad greeting: {greeting!r}")
+            try:
+                major = int(parts[1].split(".")[0])
+            except ValueError:
+                raise MonitorUnavailable(f"bad greeting version: {greeting!r}")
+            if major != 1:
+                raise MonitorUnavailable(
+                    f"unsupported monitor protocol version {parts[1]}")
+            if self.secret and "AUTH_REQUIRED" not in greeting[0]:
+                # Bridge configured with a secret but monitor does not
+                # demand AUTH: wrong monitor / secret not set there.
+                # Fail loudly instead of running unauthenticated.
+                raise MonitorUnavailable(
+                    "BUSSAFE_SECRET set but monitor greeting lacks "
+                    "AUTH_REQUIRED (secret mismatch / wrong monitor)")
             if "AUTH_REQUIRED" in greeting[0] and not self.secret:
                 raise MonitorUnavailable(
                     "monitor requires AUTH but BUSSAFE_SECRET is not set")
@@ -334,6 +349,7 @@ class QnxBridge:
                 "tracker_status": {},
                 "names": {},
                 "absent": set(),
+                "swept": False,
             }
             self.buses[bus_id] = bus
         return bus
@@ -410,6 +426,8 @@ class QnxBridge:
                     if sid not in seen_sids:
                         del cache[sid]
             bus["absent"] &= seen_sids
+        if transitions:
+            bus["swept"] = False
         for op, sid in transitions:
             if op == "board":
                 self._board(bus_id, sid)
@@ -428,6 +446,14 @@ class QnxBridge:
             ]
             if missing:
                 try:
+                    if not self._route_owned(bus_id):
+                        # Monitor route is another bus's (or gone):
+                        # ADDSTUDENT would register our students on
+                        # the wrong route. Clear stale flag and let
+                        # the next board/end re-ensure our route.
+                        self.log(f"late roster register skipped for bus "
+                                 f"{bus_id}: route not owned")
+                        return
                     blocks = self.client.run(
                         [f"ADDSTUDENT {sid}" for sid in missing])
                     self._note_warn(bus_id, blocks)
@@ -573,6 +599,7 @@ class QnxBridge:
             self.log(f"route start for bus {bus_id} not accepted: {blocks[0]}")
             return False
         bus["active"] = True
+        prior = dict(bus["students"])
         for sid, block in zip(roster, blocks[1:]):
             state = self._addstudent_state(block, sid)
             if state in ("EXPECTED", "ONBOARD", "ALIGHTED", "ABSENT"):
@@ -584,8 +611,54 @@ class QnxBridge:
                 bus["students"][sid] = "ABSENT"
             else:
                 self.log(f"MARKABSENT {sid} rejected at route start: {block}")
+        self._restore_fresh_states(bus_id, roster, prior)
         self.log(f"route {bus['route_id']} started, roster {roster}")
         return True
+
+    def _restore_fresh_states(self, bus_id, roster, prior):
+        """Replay known boarding state onto a freshly started route.
+
+        Route loss + fresh STARTROUTE (monitor restart without state)
+        otherwise resets everyone to EXPECTED: boarded children would
+        false-alert NEVER_BOARDED and still-onboard children would be
+        missed. Mirror the adopt path: re-BOARD tracker-boarded,
+        restore ALIGHTED (BOARD+ALIGHT) for previously alighted /
+        previously onboard now waiting. ABSENT already MARKABSENTed.
+        """
+        bus = self._bus(bus_id)
+        commands = []
+        for sid in roster:
+            if bus["students"].get(sid) != "EXPECTED":
+                continue
+            status = bus["tracker_status"].get(sid)
+            if status == "boarded":
+                commands.append(("board", sid, f"BOARD {sid}"))
+            elif prior.get(sid) in ("ALIGHTED", "ONBOARD"):
+                commands.append(("board", sid, f"BOARD {sid}"))
+                commands.append(("alight", sid, f"ALIGHT {sid}"))
+        if not commands:
+            return
+        try:
+            blocks = self.client.run([c for _o, _s, c in commands])
+        except MonitorUnavailable as exc:
+            self.connected = False
+            for op, sid, _c in commands:
+                self._queue(op, bus_id, sid)
+            self.log(f"fresh-route state restore queued: {exc}")
+            return
+        self._note_warn(bus_id, blocks)
+        for (op, sid, _c), block in zip(commands, blocks):
+            if op == "board" and (
+                    self._reply_exact(block, "OK", "BOARDED", sid)
+                    or self._reply_exact(block, "ERR", "ALREADY_ONBOARD", sid)):
+                if bus["students"].get(sid) != "ALIGHTED":
+                    bus["students"][sid] = "ONBOARD"
+            elif op == "alight" and (
+                    self._reply_exact(block, "OK", "ALIGHTED", sid)
+                    or self._reply_exact(block, "ERR", "NOT_ONBOARD", sid)):
+                bus["students"][sid] = "ALIGHTED"
+            else:
+                self.log(f"fresh restore {op} {sid} unexpected: {block}")
 
     def _reconcile_adopted(self, bus_id: str) -> None:
         """Reconcile tracker roster against an adopted restored route.
@@ -700,6 +773,7 @@ class QnxBridge:
 
     def _board(self, bus_id: str, sid: str) -> None:
         bus = self._bus(bus_id)
+        bus["swept"] = False
         if self._has_pending(bus_id, sid):
             # Preserve event order behind queued ops for this student.
             self._queue("board", bus_id, sid)
@@ -797,7 +871,14 @@ class QnxBridge:
             self._queue("end", bus_id)
             return
         if not bus["active"]:
-            return
+            if bus.get("swept") or not bus["tracker_status"]:
+                return
+            # No-show trip: nobody boarded, so no BOARD ever started
+            # the route -- without this the NEVER_BOARDED sweep
+            # silently never fires. Start it now, then sweep.
+            if not self._ensure_route(bus_id):
+                self._queue("end", bus_id)
+                return
         try:
             owner = self._monitor_route_id()
             if owner is not None and owner != bus["route_id"]:
@@ -850,6 +931,7 @@ class QnxBridge:
             f"alert(s){replay}: {reply}"
         )
         bus["students"] = {}
+        bus["swept"] = True
 
     def _record_alert(self, bus_id: str, kind: str, sid: str) -> None:
         bus = self._bus(bus_id)
