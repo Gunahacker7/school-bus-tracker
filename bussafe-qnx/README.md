@@ -154,7 +154,7 @@ added checks is pending.
 
 ## The demo
 
-**Watch the demo video (1:27, public):**
+**Watch the demo video (1:26, public):**
 https://www.youtube.com/watch?v=jlcmSMxtBw8
 — on the author's tech channel:
 https://www.youtube.com/channel/UCyvAavfB1xugxCh0ynjrRrA
