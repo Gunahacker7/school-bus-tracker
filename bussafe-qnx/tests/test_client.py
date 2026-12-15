@@ -32,7 +32,7 @@ SCRIPT = [
     ("ALIGHT STU999",   "ERR UNKNOWN_STUDENT STU999"),
     ("STATUS",          "COUNT TOTAL 4 ONBOARD 1 ALIGHTED 1 EXPECTED 1 ABSENT 1"),
     ("ENDROUTE",        "ALERT STILL_ONBOARD STU002"),
-    ("ENDROUTE",        "ERR NO_ROUTE"),          # route already ended
+    ("ENDROUTE",        "REPLAY 1"),              # idempotent: lost-reply retry replays sweep
     ("STATUS",          "ROUTE NONE INACTIVE"),
     ("STATUS",          "COUNT TOTAL 0"),   # ended roster cleared, not stale
     ("QUIT",            "OK BYE"),

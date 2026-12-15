@@ -36,7 +36,7 @@ not claim drop-off or door-to-door tracking.
 ```
 
 - **`monitor/bussafe_monitor.c`** — the QNX native service (single file,
-  ~29 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`
+  ~43 KB of C). Per-student state machine `EXPECTED → ONBOARD → ALIGHTED`
   (plus `ABSENT`, excluded from the NEVER_BOARDED sweep),
   route lifecycle, the end-of-route sweep, and **persistence**: state is
   written atomically (temp file + rename) to `/data/var/bussafe/state`
@@ -57,11 +57,15 @@ not claim drop-off or door-to-door tracking.
 
 Line-based TCP, guest port **4570** (override: `BUSSAFE_PORT` env or
 argv[1]; state path override: `BUSSAFE_STATE` env or argv[2]).
-On connect the service sends `BUSSAFE 1.2 READY`. Every reply block ends
-with a line containing only `.`.
+On connect the service sends `BUSSAFE 1.3 READY` (plus `AUTH_REQUIRED`
+when a secret is set, see Security). Up to 16 clients may be connected
+concurrently; commands execute serially in the monitor's single thread,
+so shared route state cannot race, and an idle client cannot lock
+others out. Every reply block ends with a line containing only `.`.
 
 | Command | Success reply | Notes |
 |---|---|---|
+| `AUTH <secret>` | `OK AUTHENTICATED` | required first when `BUSSAFE_SECRET` is set; wrong secret closes the connection |
 | `PING` | `OK PONG` | liveness |
 | `STARTROUTE <route_id>` | `OK ROUTE_STARTED <id>` | `ERR ROUTE_ACTIVE` if a route is running |
 | `ADDSTUDENT <student_id>` | `OK <state> <id>` | roster registration; re-adding reports the actual current state, and re-adding an ABSENT student returns them to EXPECTED |
@@ -69,12 +73,13 @@ with a line containing only `.`.
 | `BOARD <student_id>` | `OK BOARDED <id>` | auto-registers unknown ids (walk-ons); `ERR ALREADY_ONBOARD` on double-board |
 | `ALIGHT <student_id>` | `OK ALIGHTED <id>` | `ERR NOT_ONBOARD` / `ERR UNKNOWN_STUDENT` guards |
 | `STATUS` | `ROUTE …` + `COUNT …` + one `STUDENT …` line each | full snapshot |
-| `ENDROUTE` | `OK ROUTE_ENDED <id>` + `ALERT …` lines + `ALERTS <n>` | runs the safety sweep |
+| `ENDROUTE` | `OK ROUTE_ENDED <id>` + `ALERT …` lines + `ALERTS <n>` | runs the safety sweep; **idempotent** — a retry after a lost reply replays the persisted sweep with `REPLAY 1` |
 | `QUIT` | `OK BYE` | closes the connection |
 
 A state-changing reply also carries `WARN STATE_NOT_PERSISTED` if the
 state-file save failed, so the client never believes an event is
-crash-safe when it is not. Errors are `ERR <CODE> <message>`. Arity is strict: extra trailing
+crash-safe when it is not; the bridge surfaces it as an urgent
+`STATE_NOT_PERSISTED` alert in the tracker feed. Errors are `ERR <CODE> <message>`. Arity is strict: extra trailing
 tokens (e.g. `ENDROUTE later`) are `ERR BADARG`, never silently ignored. Malformed input — empty lines,
 garbage, oversized lines, binary bytes — always gets a clean error
 reply; the service never crashes or hangs on bad input (proven by the
@@ -132,6 +137,8 @@ build instead. `bridge_test.py` talks to the tracker HTTP API.
 | `tests/restart_test.py` | Persistence: build a route, snapshot `STATUS`, then restart the monitor (in our runs it was SIGKILLed mid-route) and compare — the recovered `STATUS` must match line for line, and the sweep on the recovered state must be correct | **13/13** (8 + 5) |
 | `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **25/25** |
 | `tests/bridge_test.py` | End-to-end integration: drives the School Bus Tracker through its own HTTP API (check in 2, check out 1, complete the trip) and verifies the monitor-side effects and the alerts in the tracker feed. Needs the tracker running with the bridge enabled | **9/9** |
+| `tests/bridge_unit_test.py` | Bridge failure paths with a fake monitor (no tracker/QEMU needed): route loss mid-trip, wrong-route ownership guard, adopt-after-restart roster reconciliation, token edge ids, poll snapshot freshness, alert-feed dedupe, exact reply matching, WARN surfacing, per-bus roster isolation, lost-reply sweep replay capture, non-blocking read surfaces | **21/21** |
+| `tests/limitations_test.py` | Shared-secret AUTH (reject-before-auth, wrong-secret close, bridge AUTH), multi-client concurrency (idle client cannot lock others out, shared state), ENDROUTE idempotent replay incl. across monitor restart | **16/16** |
 
 `restart_test.py` expects to control the monitor process for the kill /
 restart cycle — see the header comment in the file for its exact usage.
@@ -139,10 +146,11 @@ restart cycle — see the header comment in the file for its exact usage.
 Verified in QNX 8.0 under QEMU (monitor v1.1): **17/17 + 13/13 +
 robustness 19/19 + 9/9, bridge-down resilience 5/5**, corrupt-state
 recovery. The suites have since grown (protocol **20/20**, robustness
-**25/25**, monitor v1.2 with ABSENT state), re-verified on the host
-build via `make test` plus a host SIGKILL/restart cycle (13/13, same
-C source, `-Wall -Wextra` clean); QNX re-run of the added checks is
-pending.
+**25/25**, bridge unit **21/21**, limitations **16/16**, monitor v1.3
+with ABSENT state, AUTH, multi-client and sweep replay), re-verified
+on the host build via `make test` plus a host SIGKILL/restart cycle
+(13/13, same C source, `-Wall -Wextra` clean); QNX re-run of the
+added checks is pending.
 
 ## The demo
 
@@ -169,13 +177,17 @@ the real system running.
   boarding state. Atomic state persistence + SIGKILL/restart recovery
   (13/13) is the safety-critical property QNX deployment gives us.
 - **Not yet QNX-idiomatic:** it uses POSIX sockets, not QNX message
-  passing / resource managers / real-time scheduling yet. That is the
-  stated next step, not a hidden gap.
-- **Known limits:** single-client sequential model (one bus/route at a
-  time) and unauthenticated TCP (trusted LAN only, see Security
-  below). ENDROUTE reply-loss is not idempotent: if the sweep reply
-  is lost in transit, a retry gets `ERR NO_ROUTE` and the bridge
-  raises a manual-check alert instead of the captured sweep.
+  passing / resource managers / real-time scheduling yet. The concrete
+  migration design (message structs, `MsgReceive` loop, sender
+  allowlist instead of a secret, resource-manager variant, RT
+  priority) is specified in `docs/QNX-MESSAGE-PASSING.md`; it is a
+  design note, not built code, and is not claimed as tested.
+- **Known limits:** one active route at a time (one bus per monitor;
+  up to 16 concurrent client connections, commands serialised).
+  TCP auth is a shared secret when `BUSSAFE_SECRET` is set (see
+  Security); without it the protocol is unauthenticated and must stay
+  on a trusted LAN / loopback. ENDROUTE is idempotent: a lost sweep
+  reply is recovered by retry, which replays the persisted sweep.
 
 ## License
 
@@ -194,19 +206,21 @@ author's earlier project (also MIT).
 - **Pre-existing:** the School Bus Tracker web app in the repo root
   (earlier project, MIT) — BusSafe integrates with it, it is not claimed
   as new QNX work.
-- **Proof pointers:** test table above (20/20 + 13/13 + 25/25 host / 17/17 + 19/19 QNX v1.1 + 9/9,
+- **Proof pointers:** test table above (20/20 + 13/13 + 25/25 + 21/21 + 16/16 host / 17/17 + 19/19 QNX v1.1 + 9/9,
   bridge-down 5/5), demo video above, Devpost:
   https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
 
 ## Security & deployment mitigation
 
-- Monitor TCP protocol (port 4570) is **unauthenticated** — a deliberate
-  reference-setup trade-off, not an internet service. Mitigation: run it
-  only on a trusted in-vehicle LAN or behind the QEMU host-forward
-  (`127.0.0.1:14570`), never expose it publicly; non-QEMU deployments
-  can set `BUSSAFE_BIND=127.0.0.1` to restrict it to loopback.
-  Production hardening would add a shared-secret/HMAC handshake + TLS
-  before any wider network.
+- Monitor TCP protocol (port 4570) supports **shared-secret auth**:
+  set `BUSSAFE_SECRET` (8–128 printable non-space chars) on both the
+  monitor and the bridge; clients must `AUTH` before any command
+  (constant-time compare, wrong secret closes the connection, 10 s
+  auth deadline, secret never logged). Without a secret it is
+  unauthenticated — reference setup only: trusted in-vehicle LAN or
+  QEMU host-forward (`127.0.0.1:14570`), never public; non-QEMU
+  deployments can also set `BUSSAFE_BIND=127.0.0.1` for loopback-only.
+  TLS is still required before any wider network.
 - Bridge is env-flagged (`BUSSAFE_BRIDGE_ENABLED`, default off) and
   failure-isolated; tracker endpoints it uses stay behind the tracker's
   existing staff-token auth.
@@ -214,6 +228,6 @@ author's earlier project (also MIT).
   owner-only permissions (0600, symlink-safe temp creation), corrupt
   state is logged and ignored (never blocks startup), and
   malformed/oversized/binary/control-byte input is rejected without
-  executing (robustness suite 25/25 host, 19/19 in QNX v1.1). IDs are restricted to a
+  executing (robustness suite 25/25 + limitations suite 16/16 host, 19/19 in QNX v1.1). IDs are restricted to a
   log-safe charset, so they cannot inject terminal escapes or forge
   log/state lines.
