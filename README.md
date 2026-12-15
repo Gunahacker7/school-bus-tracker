@@ -1,3 +1,16 @@
+> ## 🏆 QNX Global Hackathon 2026 — BusSafe QNX
+> **Judges: start here → [`bussafe-qnx/`](bussafe-qnx/README.md)**
+> Native C boarding-safety monitor on QNX 8.0 (state machine, end-of-route
+> safety sweep, atomic persistence, robustness/restart/bridge test suites).
+> - Devpost: https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
+> - Demo: https://www.youtube.com/watch?v=jlcmSMxtBw8
+> - New work for QNX (Nov 2026): everything under `bussafe-qnx/` — monitor,
+>   bridge, tests. The tracker web app below is the pre-existing pilot it
+>   integrates with.
+> - Security note: monitor TCP port is unauthenticated by design for the
+>   in-vehicle/QEMU reference setup — deploy only on a trusted vehicle LAN /
+>   host-forward, never internet-exposed; bridge is env-flagged default-off.
+
 # Live School Bus Tracker — S. N. S Matriculation School
 
 Live school bus tracking and student pickup attendance web app for

@@ -152,3 +152,32 @@ the real system running.
 MIT — see `LICENSE`. The QNX monitor and bridge are original work for
 this hackathon; the School Bus Tracker app they integrate with is the
 author's earlier project (also MIT).
+
+## Evidence for judges — what is new, and when
+
+- **New work for QNX Global Hackathon 2026 (Nov 2026):** everything in
+  this `bussafe-qnx/` folder — `monitor/bussafe_monitor.c` (native QNX 8.0
+  C service), `bridge/qnx_bridge.py`, and all four suites in `tests/`.
+  Built, compiled with QNX SDP 8.0 `qcc`, and verified inside QNX 8.0
+  under QEMU during the hackathon window; submitted on Devpost
+  23 Nov 2026, editable to 16 Dec 2026 12:30 AM IST.
+- **Pre-existing:** the School Bus Tracker web app in the repo root
+  (earlier project, MIT) — BusSafe integrates with it, it is not claimed
+  as new QNX work.
+- **Proof pointers:** test table above (17/17 + 13/13 + 19/19 + 9/9,
+  bridge-down 5/5), demo video above, Devpost:
+  https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
+
+## Security & deployment mitigation
+
+- Monitor TCP protocol (port 4570) is **unauthenticated** — a deliberate
+  reference-setup trade-off, not an internet service. Mitigation: run it
+  only on a trusted in-vehicle LAN or behind the QEMU host-forward
+  (`127.0.0.1:14570`), never expose it publicly; production hardening
+  would add a shared-secret/HMAC handshake + TLS before any wider network.
+- Bridge is env-flagged (`BUSSAFE_BRIDGE_ENABLED`, default off) and
+  failure-isolated; tracker endpoints it uses stay behind the tracker's
+  existing staff-token auth.
+- Monitor runs unprivileged, state file is atomic temp+rename, corrupt
+  state is logged and ignored (never blocks startup), malformed/oversized/
+  binary input gets clean `ERR` replies (robustness suite 19/19).
