@@ -55,8 +55,27 @@ def _env_bool(name: str) -> bool:
 
 ENABLED = _env_bool("BUSSAFE_BRIDGE_ENABLED")
 HOST = os.environ.get("BUSSAFE_HOST", "127.0.0.1").strip() or "127.0.0.1"
-PORT = int(os.environ.get("BUSSAFE_PORT", "14570") or "14570")
-POLL_SECONDS = float(os.environ.get("BUSSAFE_POLL_SECONDS", "5") or "5")
+
+
+def _env_int(name: str, default: int) -> int:
+    # A typo'd env var must never crash the tracker at import time.
+    try:
+        return int(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+PORT = _env_int("BUSSAFE_PORT", 14570)
+if not 1 <= PORT <= 65535:
+    PORT = 14570
+POLL_SECONDS = max(1.0, _env_float("BUSSAFE_POLL_SECONDS", 5.0))
 
 CONNECT_TIMEOUT = 2.0     # seconds; QEMU slirp accepts then EOFs when down
 BREAKER_SECONDS = 5.0     # after a failure, fail fast for this long
@@ -66,7 +85,10 @@ MAX_LOG_LINES = 200
 
 def _token(raw) -> str:
     """Make an id safe for the monitor's whitespace-delimited protocol."""
-    return "".join(ch if not ch.isspace() else "-" for ch in str(raw)).strip() or "?"
+    # Monitor ids are capped at 47 chars and it now rejects longer ones,
+    # so truncate here instead of sending an id it will refuse.
+    token = "".join(ch if not ch.isspace() else "-" for ch in str(raw)).strip()
+    return token[:47] or "?"
 
 
 # --------------------------------------------------------------------------
@@ -123,7 +145,9 @@ class MonitorClient:
     def _read_block(fh):
         lines = []
         while True:
-            line = fh.readline()
+            if len(lines) > 2000:
+                raise MonitorUnavailable("reply block too large")
+            line = fh.readline(4096)
             if not line:
                 raise MonitorUnavailable("monitor closed the connection")
             line = line.rstrip("\n").rstrip("\r")
@@ -148,6 +172,7 @@ class QnxBridge:
         self.alerts = []          # alertFeed-shaped dicts, newest last
         self.last_status = {}     # bus_id -> STATUS snapshot dict
         self.connected = False
+        self.pending = []         # (op, bus_id, sid) retries, monitor-down
         self.log_lines = []
         self._poll_started = False
 
@@ -187,6 +212,10 @@ class QnxBridge:
         if not isinstance(stops, list):
             return
         bus = self._bus(bus_id)
+        transitions = []   # applied after the full roster is ingested,
+        # so a route started by the first transition already knows
+        # every student (otherwise later roster entries never register
+        # as EXPECTED and NEVER_BOARDED alerts are lost).
         for stop in stops:
             if not isinstance(stop, dict):
                 continue
@@ -204,16 +233,57 @@ class QnxBridge:
                 bus["tracker_status"][sid] = status
                 if status == "absent":
                     bus["absent"].add(sid)
+                elif status in ("waiting", "boarded"):
+                    bus["absent"].discard(sid)
                 # Snapshot reconciliation: a status flip observed in the
                 # synced state is a real boarding transition (covers the
                 # board-all-at-stop flow, which carries no student ids).
-                if previous is not None and previous != status:
-                    if previous == "waiting" and status == "boarded":
-                        self._board(bus_id, sid)
-                    elif previous == "boarded" and status == "waiting":
-                        self._alight(bus_id, sid)
+                if previous != status:
+                    if status == "boarded" and previous in (None, "waiting", "absent"):
+                        transitions.append(("board", sid))
+                    elif previous == "boarded" and status in ("waiting", "absent"):
+                        transitions.append(("alight", sid))
+        for op, sid in transitions:
+            if op == "board":
+                self._board(bus_id, sid)
+            else:
+                self._alight(bus_id, sid)
+        # Students who join the roster after the route started must
+        # still register as EXPECTED, or NEVER_BOARDED misses them.
+        if bus["active"]:
+            missing = [
+                sid for sid, st in bus["tracker_status"].items()
+                if sid not in bus["students"] and sid not in bus["absent"]
+                and st != "absent"
+            ]
+            if missing:
+                try:
+                    self.client.run([f"ADDSTUDENT {sid}" for sid in missing])
+                    for sid in missing:
+                        bus["students"][sid] = "EXPECTED"
+                except MonitorUnavailable as exc:
+                    self.connected = False
+                    self.log(f"late roster register failed: {exc}")
 
     # -- monitor operations --------------------------------------------------
+    def _queue(self, op: str, bus_id: str, sid: str = "") -> None:
+        item = (op, bus_id, sid)
+        if item not in self.pending:
+            self.pending.append(item)
+
+    def _drain_pending(self) -> None:
+        # Retry operations that failed while the monitor was down, so a
+        # BOARD/ALIGHT/ENDROUTE is never silently lost. Failures
+        # re-queue themselves for the next poll.
+        pending, self.pending = self.pending, []
+        for op, bus_id, sid in pending:
+            if op == "board":
+                self._board(bus_id, sid)
+            elif op == "alight":
+                self._alight(bus_id, sid)
+            elif op == "end":
+                self._end_route(bus_id)
+
     def _ensure_route(self, bus_id: str) -> bool:
         bus = self._bus(bus_id)
         if bus["active"]:
@@ -238,6 +308,20 @@ class QnxBridge:
             for line in blocks[0]
         )
         if not started:
+            # Monitor may have restarted mid-route and restored OUR
+            # route from its state file: adopt it instead of wedging.
+            try:
+                status = self.client.run(["STATUS"])[0]
+            except MonitorUnavailable:
+                status = []
+            if any(l == f"ROUTE {bus['route_id']} ACTIVE" for l in status):
+                bus["active"] = True
+                for line in status:
+                    parts = line.split()
+                    if len(parts) == 3 and parts[0] == "STUDENT":
+                        bus["students"][parts[1]] = parts[2]
+                self.log(f"adopted restored route {bus['route_id']} after monitor restart")
+                return True
             # Another bus may own the monitor's single active route.
             self.log(f"route start for bus {bus_id} not accepted: {blocks[0]}")
             return False
@@ -252,12 +336,14 @@ class QnxBridge:
         if bus["students"].get(sid) == "ONBOARD":
             return
         if not self._ensure_route(bus_id):
+            self._queue("board", bus_id, sid)
             return
         try:
             blocks = self.client.run([f"BOARD {sid}"])
         except MonitorUnavailable as exc:
             self.connected = False
-            self.log(f"BOARD {sid} (bus {bus_id}) failed: {exc}")
+            self._queue("board", bus_id, sid)
+            self.log(f"BOARD {sid} (bus {bus_id}) failed, queued: {exc}")
             return
         self.connected = True
         reply = blocks[0]
@@ -277,7 +363,8 @@ class QnxBridge:
             blocks = self.client.run([f"ALIGHT {sid}"])
         except MonitorUnavailable as exc:
             self.connected = False
-            self.log(f"ALIGHT {sid} (bus {bus_id}) failed: {exc}")
+            self._queue("alight", bus_id, sid)
+            self.log(f"ALIGHT {sid} (bus {bus_id}) failed, queued: {exc}")
             return
         self.connected = True
         reply = blocks[0]
@@ -297,7 +384,8 @@ class QnxBridge:
             blocks = self.client.run(["ENDROUTE"])
         except MonitorUnavailable as exc:
             self.connected = False
-            self.log(f"ENDROUTE (bus {bus_id}) failed: {exc}")
+            self._queue("end", bus_id)
+            self.log(f"ENDROUTE (bus {bus_id}) failed, queued: {exc}")
             return
         self.connected = True
         bus["active"] = False
@@ -420,6 +508,8 @@ class QnxBridge:
 
     # -- STATUS polling --------------------------------------------------------
     def poll_once(self) -> None:
+        if self.pending:
+            self._drain_pending()
         try:
             blocks = self.client.run(["STATUS"])
         except MonitorUnavailable:
@@ -505,12 +595,12 @@ class QnxBridge:
                     feed = []
                     state["alertFeed"] = feed
                 known = {
-                    item.get("text")
+                    (item.get("text"), item.get("time"))
                     for item in feed
                     if isinstance(item, dict)
                 }
                 for alert in self.alerts:
-                    if alert["busId"] == bus_id and alert["text"] not in known:
+                    if alert["busId"] == bus_id and (alert["text"], alert["time"]) not in known:
                         feed.append(dict(alert))
         return fleet
 

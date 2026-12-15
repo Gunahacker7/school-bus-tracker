@@ -54,6 +54,7 @@
 #include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -168,8 +169,28 @@ static void save_state(void)
                 (long long)g_students[i].alight_time);
     }
     fprintf(f, "END\n");
-    if (fclose(f) != 0 || rename(tmp_path, g_state_path) != 0)
+    /* fsync before rename + fsync the directory after, so a power cut
+     * cannot resurrect the previous state file (or lose the new one). */
+    if (ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0) {
+        fclose(f);
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
+        return;
+    }
+    if (fclose(f) != 0 || rename(tmp_path, g_state_path) != 0) {
+        log_event("STATE_SAVE_FAILED", g_state_path, NULL);
+        return;
+    }
+    {
+        char dir[256];
+        char *slash;
+        int dfd;
+        strncpy(dir, g_state_path, sizeof(dir) - 1);
+        dir[sizeof(dir) - 1] = '\0';
+        slash = strrchr(dir, '/');
+        if (slash) *slash = '\0';
+        dfd = open(slash ? dir : ".", O_RDONLY);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+    }
 }
 
 /* Load state saved by a previous run. Missing file = fresh start;
@@ -182,8 +203,13 @@ static void load_state(void)
         log_event("STATE_LOAD_NONE", g_state_path, NULL);
         return;
     }
-    if (!fgets(line, sizeof(line), f) ||
-        strncmp(line, STATE_MAGIC, strlen(STATE_MAGIC)) != 0) {
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        log_event("STATE_LOAD_BAD_HEADER", g_state_path, NULL);
+        return;
+    }
+    line[strcspn(line, "\r\n")] = '\0';
+    if (strcmp(line, STATE_MAGIC) != 0) {
         fclose(f);
         log_event("STATE_LOAD_BAD_HEADER", g_state_path, NULL);
         return;
@@ -192,21 +218,30 @@ static void load_state(void)
     g_route_active = 0;
     g_route_id[0] = '\0';
     g_alert_count = 0;
+    {
+    int saw_end = 0;
     while (fgets(line, sizeof(line), f)) {
         char id[ID_LEN];
         int st;
         long long bt, at;
         student_t *s;
-        if (sscanf(line, "ROUTE_ACTIVE %d", &g_route_active) == 1) continue;
-        if (sscanf(line, "ROUTE_ID %47s", id) == 1) {
-            if (strcmp(id, "-") != 0)
-                strncpy(g_route_id, id, ID_LEN - 1);
+        if (sscanf(line, "ROUTE_ACTIVE %d", &g_route_active) == 1) {
+            g_route_active = (g_route_active == 1);
             continue;
         }
-        if (sscanf(line, "ALERTS %d", &g_alert_count) == 1) continue;
-        if (strncmp(line, "END", 3) == 0) break;
+        if (sscanf(line, "ROUTE_ID %47s", id) == 1) {
+            if (strcmp(id, "-") != 0)
+                snprintf(g_route_id, ID_LEN, "%s", id);
+            continue;
+        }
+        if (sscanf(line, "ALERTS %d", &g_alert_count) == 1) {
+            if (g_alert_count < 0) g_alert_count = 0;
+            continue;
+        }
+        if (strncmp(line, "END", 3) == 0) { saw_end = 1; break; }
         if (sscanf(line, "STUDENT %47s %d %lld %lld", id, &st, &bt, &at) == 4) {
             if (st < 0 || st > 2) continue;
+            if (find_student(id)) continue;   /* no duplicates */
             s = add_student(id);
             if (!s) break;
             s->state = (student_state_t)st;
@@ -216,6 +251,17 @@ static void load_state(void)
         /* unknown lines are ignored (forward-compatible) */
     }
     fclose(f);
+    if (!saw_end) {
+        /* Truncated state = partial roster = a child could vanish from
+         * the safety sweep. Discard it all and start fresh, loudly. */
+        g_nstudents = 0;
+        g_route_active = 0;
+        g_route_id[0] = '\0';
+        g_alert_count = 0;
+        log_event("STATE_LOAD_TRUNCATED_DISCARDED", g_state_path, NULL);
+        return;
+    }
+    }
     if (!g_route_active) g_route_id[0] = '\0';
     g_route_id[ID_LEN - 1] = '\0';
     log_event("STATE_LOADED", g_state_path, NULL);
@@ -225,30 +271,56 @@ static void load_state(void)
     fflush(stdout);
 }
 
-/* Send a reply block: lines..., then "." terminator. */
+/* Send a reply block: lines..., then "." terminator. send() may write
+ * partially, so loop until the whole line is out (or the peer is gone). */
+static void send_all(int fd, const char *buf, size_t len)
+{
+    while (len > 0) {
+        ssize_t w = send(fd, buf, len, 0);
+        if (w < 0) {
+            if (errno == EINTR && !g_stop) continue;
+            return;
+        }
+        buf += w;
+        len -= (size_t)w;
+    }
+}
 static void reply_begin(int fd) { (void)fd; }
 static void reply_line(int fd, const char *line)
 {
     char buf[LINE_LEN + 2];
-    snprintf(buf, sizeof(buf), "%s\n", line);
-    send(fd, buf, strlen(buf), 0);
+    int n = snprintf(buf, sizeof(buf), "%s\n", line);
+    if (n > 0) send_all(fd, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
 }
-static void reply_end(int fd) { send(fd, ".\n", 2, 0); }
+static void reply_end(int fd) { send_all(fd, ".\n", 2); }
 static void reply1(int fd, const char *line) { reply_line(fd, line); reply_end(fd); }
 
-static void handle_command(int fd, char *line)
+/* Returns 1 if the connection should close (QUIT). */
+static int handle_command(int fd, char *line)
 {
-    char cmd[32] = "", arg[ID_LEN] = "";
+    char cmd[32] = "", arg[128] = "";
     char out[LINE_LEN];
-    int n = sscanf(line, "%31s %47s", cmd, arg);
-    if (n <= 0) { reply1(fd, "ERR EMPTY empty command"); return; }
+    int n = sscanf(line, "%31s %127s", cmd, arg);
+    if (n <= 0) { reply1(fd, "ERR EMPTY empty command"); return 0; }
+    /* Never silently truncate an id: two different students sharing a
+     * 47-char prefix would collapse into one record and one child
+     * would vanish from the safety sweep. "-" is the state file's
+     * "no route" sentinel, so it is not a valid id either. */
+    if (n >= 2 && (strlen(arg) >= ID_LEN || strcmp(arg, "-") == 0) &&
+        (strcasecmp(cmd, "STARTROUTE") == 0 ||
+         strcasecmp(cmd, "ADDSTUDENT") == 0 ||
+         strcasecmp(cmd, "BOARD") == 0 ||
+         strcasecmp(cmd, "ALIGHT") == 0)) {
+        reply1(fd, "ERR BADARG id too long or reserved");
+        return 0;
+    }
 
     if (strcasecmp(cmd, "PING") == 0) {
         reply1(fd, "OK PONG");
     }
     else if (strcasecmp(cmd, "STARTROUTE") == 0) {
-        if (n < 2) { reply1(fd, "ERR BADARG STARTROUTE needs a route id"); return; }
-        if (g_route_active) { reply1(fd, "ERR ROUTE_ACTIVE a route is already active; ENDROUTE first"); return; }
+        if (n < 2) { reply1(fd, "ERR BADARG STARTROUTE needs a route id"); return 0; }
+        if (g_route_active) { reply1(fd, "ERR ROUTE_ACTIVE a route is already active; ENDROUTE first"); return 0; }
         /* New route: clear previous session state. */
         g_nstudents = 0;
         g_alert_count = 0;
@@ -262,32 +334,33 @@ static void handle_command(int fd, char *line)
     }
     else if (strcasecmp(cmd, "ADDSTUDENT") == 0) {
         student_t *s;
-        if (n < 2) { reply1(fd, "ERR BADARG ADDSTUDENT needs a student id"); return; }
-        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return; }
+        if (n < 2) { reply1(fd, "ERR BADARG ADDSTUDENT needs a student id"); return 0; }
+        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return 0; }
         s = find_student(arg);
         if (!s) {
             s = add_student(arg);
             if (s) save_state();
         }
-        if (!s) { reply1(fd, "ERR FULL student table full"); return; }
-        log_event("EXPECTED", s->id, NULL);
-        snprintf(out, sizeof(out), "OK EXPECTED %s", s->id);
+        if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
+        log_event(state_name(s->state), s->id, NULL);
+        snprintf(out, sizeof(out), "OK %s %s", state_name(s->state), s->id);
         reply1(fd, out);
     }
     else if (strcasecmp(cmd, "BOARD") == 0) {
         student_t *s;
-        if (n < 2) { reply1(fd, "ERR BADARG BOARD needs a student id"); return; }
-        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return; }
+        if (n < 2) { reply1(fd, "ERR BADARG BOARD needs a student id"); return 0; }
+        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return 0; }
         s = find_student(arg);
         if (!s) s = add_student(arg);   /* walk-on: auto-register */
-        if (!s) { reply1(fd, "ERR FULL student table full"); return; }
+        if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
         if (s->state == ST_ONBOARD) {
             snprintf(out, sizeof(out), "ERR ALREADY_ONBOARD %s", s->id);
             reply1(fd, out);
-            return;
+            return 0;
         }
         s->state = ST_ONBOARD;
         s->board_time = time(NULL);
+        s->alight_time = 0;   /* re-boarding clears the old alight */
         save_state();
         log_event("BOARDED", s->id, NULL);
         snprintf(out, sizeof(out), "OK BOARDED %s", s->id);
@@ -295,18 +368,18 @@ static void handle_command(int fd, char *line)
     }
     else if (strcasecmp(cmd, "ALIGHT") == 0) {
         student_t *s;
-        if (n < 2) { reply1(fd, "ERR BADARG ALIGHT needs a student id"); return; }
-        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return; }
+        if (n < 2) { reply1(fd, "ERR BADARG ALIGHT needs a student id"); return 0; }
+        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route; STARTROUTE first"); return 0; }
         s = find_student(arg);
         if (!s) {
             snprintf(out, sizeof(out), "ERR UNKNOWN_STUDENT %s", arg);
             reply1(fd, out);
-            return;
+            return 0;
         }
         if (s->state != ST_ONBOARD) {
             snprintf(out, sizeof(out), "ERR NOT_ONBOARD %s", s->id);
             reply1(fd, out);
-            return;
+            return 0;
         }
         s->state = ST_ALIGHTED;
         s->alight_time = time(NULL);
@@ -333,7 +406,7 @@ static void handle_command(int fd, char *line)
                  g_nstudents, n_on, n_al, n_ex);
         reply_line(fd, out);
         for (i = 0; i < g_nstudents; i++) {
-            snprintf(out, sizeof(out), "STUDENT %s %s",
+            snprintf(out, sizeof(out), "STUDENT %.47s %s",
                      g_students[i].id, state_name(g_students[i].state));
             reply_line(fd, out);
         }
@@ -341,19 +414,19 @@ static void handle_command(int fd, char *line)
     }
     else if (strcasecmp(cmd, "ENDROUTE") == 0) {
         int i;
-        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route"); return; }
+        if (!g_route_active) { reply1(fd, "ERR NO_ROUTE no active route"); return 0; }
         reply_begin(fd);
         snprintf(out, sizeof(out), "OK ROUTE_ENDED %s", g_route_id);
         reply_line(fd, out);
         /* Safety sweep: the core check of the whole system. */
         for (i = 0; i < g_nstudents; i++) {
             if (g_students[i].state == ST_ONBOARD) {
-                snprintf(out, sizeof(out), "ALERT STILL_ONBOARD %s", g_students[i].id);
+                snprintf(out, sizeof(out), "ALERT STILL_ONBOARD %.47s", g_students[i].id);
                 reply_line(fd, out);
                 log_event("ALERT STILL_ONBOARD", g_students[i].id, g_route_id);
                 g_alert_count++;
             } else if (g_students[i].state == ST_EXPECTED) {
-                snprintf(out, sizeof(out), "ALERT NEVER_BOARDED %s", g_students[i].id);
+                snprintf(out, sizeof(out), "ALERT NEVER_BOARDED %.47s", g_students[i].id);
                 reply_line(fd, out);
                 log_event("ALERT NEVER_BOARDED", g_students[i].id, g_route_id);
                 g_alert_count++;
@@ -369,13 +442,13 @@ static void handle_command(int fd, char *line)
     }
     else if (strcasecmp(cmd, "QUIT") == 0) {
         reply1(fd, "OK BYE");
-        /* handled by caller: close connection */
-        shutdown(fd, SHUT_RD);
+        return 1;   /* caller closes the connection */
     }
     else {
         snprintf(out, sizeof(out), "ERR UNKNOWN_COMMAND %s", cmd);
         reply1(fd, out);
     }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -387,8 +460,10 @@ int main(int argc, char **argv)
     struct sockaddr_in addr;
     int opt = 1;
 
-    if (env_port && atoi(env_port) > 0) port = atoi(env_port);
-    if (argc > 1 && atoi(argv[1]) > 0) port = atoi(argv[1]);
+    if (env_port && atoi(env_port) > 0 && atoi(env_port) <= 65535)
+        port = atoi(env_port);
+    if (argc > 1 && atoi(argv[1]) > 0 && atoi(argv[1]) <= 65535)
+        port = atoi(argv[1]);
     if (env_state && env_state[0]) {
         strncpy(g_state_path, env_state, sizeof(g_state_path) - 1);
         g_state_path[sizeof(g_state_path) - 1] = '\0';
@@ -398,8 +473,18 @@ int main(int argc, char **argv)
         g_state_path[sizeof(g_state_path) - 1] = '\0';
     }
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    /* sigaction WITHOUT SA_RESTART: a plain signal() handler lets the
+     * kernel restart accept()/recv(), so SIGTERM would never stop a
+     * monitor that is waiting for (or holding) a client. */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
     signal(SIGPIPE, SIG_IGN);
 
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -430,9 +515,19 @@ int main(int argc, char **argv)
 
         client_fd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
         if (client_fd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) continue;   /* g_stop checked by loop */
             perror("accept");
+            sleep(1);   /* never busy-spin on EMFILE etc. */
             continue;
+        }
+        /* One client at a time, so an idle/stuck client must not lock
+         * every other client out forever: 30 s idle closes it. */
+        {
+            struct timeval tv;
+            tv.tv_sec = 30;
+            tv.tv_usec = 0;
+            setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         }
         log_event("CLIENT_CONNECT", inet_ntoa(caddr.sin_addr), NULL);
         reply1(client_fd, "BUSSAFE 1.1 READY");
@@ -448,7 +543,7 @@ int main(int argc, char **argv)
                 /* Empty lines get a clean ERR EMPTY reply (never silence,
                  * never a crash); overlong lines are truncated at
                  * LINE_LEN and parsed as their first token(s). */
-                handle_command(client_fd, line);
+                if (handle_command(client_fd, line)) break;   /* QUIT */
                 pos = 0;
             } else if (pos < LINE_LEN - 1) {
                 line[pos++] = ch;
