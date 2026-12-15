@@ -40,6 +40,7 @@ Configuration (environment variables only):
   BUSSAFE_POLL_SECONDS    STATUS poll interval (default 5)
 """
 
+import hashlib
 import os
 import socket
 import threading
@@ -81,14 +82,31 @@ CONNECT_TIMEOUT = 2.0     # seconds; QEMU slirp accepts then EOFs when down
 BREAKER_SECONDS = 5.0     # after a failure, fail fast for this long
 MAX_ALERTS = 50
 MAX_LOG_LINES = 200
+MAX_BUSES = 64
+MAX_ROSTER = 512
+MAX_EVENTS = 500
+MAX_PENDING = 1024
 
 
 def _token(raw) -> str:
     """Make an id safe for the monitor's whitespace-delimited protocol."""
-    # Monitor ids are capped at 47 chars and it now rejects longer ones,
-    # so truncate here instead of sending an id it will refuse.
-    token = "".join(ch if not ch.isspace() else "-" for ch in str(raw)).strip()
-    return token[:47] or "?"
+    # Monitor ids are capped at 47 chars and it rejects longer ones.
+    # Plain truncation/sanitising would re-merge distinct students who
+    # share a 47-char prefix (or differ only by whitespace) into one
+    # monitor record, so any transformed id gets a deterministic hash
+    # suffix of the ORIGINAL id to stay unique within the cap.
+    raw_s = str(raw)
+    # Also strip anything outside the monitor's id charset (control /
+    # ANSI / punctuation) so ids cannot inject into monitor logs.
+    token = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "-"
+        for ch in raw_s
+    ).strip("-")
+    if token == raw_s and 0 < len(token) <= 47 and token != "-":
+        return token
+    digest = hashlib.sha1(raw_s.encode("utf-8")).hexdigest()[:8]
+    base = (token[:38].rstrip("-") or "id")
+    return f"{base}-{digest}"
 
 
 # --------------------------------------------------------------------------
@@ -120,13 +138,14 @@ class MonitorClient:
             )
             sock.settimeout(CONNECT_TIMEOUT)
             fh = sock.makefile("r", encoding="utf-8", newline="\n")
-            greeting = self._read_block(fh)
+            deadline = time.time() + min(60.0, 10.0 + len(commands) * 0.05)
+            greeting = self._read_block(fh, deadline)
             if not greeting or not greeting[0].startswith("BUSSAFE"):
                 raise MonitorUnavailable(f"bad greeting: {greeting!r}")
             blocks = []
             for cmd in commands:
                 sock.sendall((cmd + "\n").encode("utf-8"))
-                blocks.append(self._read_block(fh))
+                blocks.append(self._read_block(fh, deadline))
             return blocks
         except MonitorUnavailable:
             self._down_until = time.time() + BREAKER_SECONDS
@@ -142,12 +161,18 @@ class MonitorClient:
                     pass
 
     @staticmethod
-    def _read_block(fh):
+    def _read_block(fh, deadline=None):
         lines = []
+        total = 0
         while True:
-            if len(lines) > 2000:
+            if len(lines) > 2000 or total > 262144:
                 raise MonitorUnavailable("reply block too large")
+            # Per-recv timeouts alone let a drip-feed peer hold the
+            # bridge lock forever; enforce a total reply deadline.
+            if deadline is not None and time.time() > deadline:
+                raise MonitorUnavailable("reply deadline exceeded")
             line = fh.readline(4096)
+            total += len(line)
             if not line:
                 raise MonitorUnavailable("monitor closed the connection")
             line = line.rstrip("\n").rstrip("\r")
@@ -186,10 +211,14 @@ class QnxBridge:
 
     # -- roster / state helpers --------------------------------------------
     def _bus(self, bus_id: str) -> dict:
+        if len(str(bus_id)) > 64:
+            raise ValueError("bus id too long")
         bus = self.buses.get(bus_id)
+        if bus is None and len(self.buses) >= MAX_BUSES:
+            raise ValueError("too many buses")
         if bus is None:
             bus = {
-                "route_id": f"RTE-{_token(bus_id)}",
+                "route_id": _token(f"RTE-{bus_id}"),
                 "active": False,
                 "students": {},
                 "tracker_status": {},
@@ -216,18 +245,25 @@ class QnxBridge:
         # so a route started by the first transition already knows
         # every student (otherwise later roster entries never register
         # as EXPECTED and NEVER_BOARDED alerts are lost).
-        for stop in stops:
+        seen = 0
+        for stop in stops[:MAX_ROSTER]:
             if not isinstance(stop, dict):
                 continue
             roster = stop.get("roster")
             if not isinstance(roster, list):
                 continue
-            for student in roster:
+            for student in roster[:MAX_ROSTER]:
+                seen += 1
+                if seen > MAX_ROSTER:
+                    break
                 if not isinstance(student, dict) or "id" not in student:
                     continue
                 sid = _token(student["id"])
                 if student.get("name"):
-                    bus["names"][sid] = str(student["name"])
+                    bus["names"][sid] = "".join(
+                        ch for ch in str(student["name"])[:80]
+                        if ch.isprintable()
+                    )
                 status = str(student.get("status") or "")
                 previous = bus["tracker_status"].get(sid)
                 bus["tracker_status"][sid] = status
@@ -258,9 +294,13 @@ class QnxBridge:
             ]
             if missing:
                 try:
-                    self.client.run([f"ADDSTUDENT {sid}" for sid in missing])
-                    for sid in missing:
-                        bus["students"][sid] = "EXPECTED"
+                    blocks = self.client.run(
+                        [f"ADDSTUDENT {sid}" for sid in missing])
+                    for sid, block in zip(missing, blocks):
+                        if any(l.startswith("OK ") for l in block):
+                            bus["students"][sid] = "EXPECTED"
+                        else:
+                            self.log(f"late ADDSTUDENT {sid} rejected: {block}")
                 except MonitorUnavailable as exc:
                     self.connected = False
                     self.log(f"late roster register failed: {exc}")
@@ -268,7 +308,7 @@ class QnxBridge:
     # -- monitor operations --------------------------------------------------
     def _queue(self, op: str, bus_id: str, sid: str = "") -> None:
         item = (op, bus_id, sid)
-        if item not in self.pending:
+        if item not in self.pending and len(self.pending) < MAX_PENDING:
             self.pending.append(item)
 
     def _drain_pending(self) -> None:
@@ -326,8 +366,11 @@ class QnxBridge:
             self.log(f"route start for bus {bus_id} not accepted: {blocks[0]}")
             return False
         bus["active"] = True
-        for sid in roster:
-            bus["students"][sid] = "EXPECTED"
+        for sid, block in zip(roster, blocks[1:]):
+            if any(l.startswith("OK ") for l in block):
+                bus["students"][sid] = "EXPECTED"
+            else:
+                self.log(f"ADDSTUDENT {sid} rejected at route start: {block}")
         self.log(f"route {bus['route_id']} started, roster {roster}")
         return True
 
@@ -388,8 +431,20 @@ class QnxBridge:
             self.log(f"ENDROUTE (bus {bus_id}) failed, queued: {exc}")
             return
         self.connected = True
-        bus["active"] = False
         reply = blocks[0]
+        if not any(l.startswith(f"OK ROUTE_ENDED {bus['route_id']}")
+                   for l in reply):
+            # Sweep did not run (e.g. monitor restarted and lost the
+            # route): never silently clear state as if it had.
+            self._record_alert(bus_id, "SWEEP_FAILED", "-")
+            self.log(f"ENDROUTE {bus['route_id']} not confirmed: {reply}")
+            if any("NO_ROUTE" in l for l in reply):
+                bus["active"] = False
+                bus["students"] = {}
+            else:
+                self._queue("end", bus_id)
+            return
+        bus["active"] = False
         captured = 0
         for line in reply:
             parts = line.split()
@@ -414,6 +469,11 @@ class QnxBridge:
             text = (
                 f"🚌 QNX BusSafe: {name} ({sid}) never boarded Bus {bus_id} "
                 "on this trip — verify with the stop / parent."
+            )
+        elif kind == "SWEEP_FAILED":
+            text = (
+                f"🚌 QNX BusSafe: end-of-route safety sweep for Bus {bus_id} "
+                "was NOT confirmed by the monitor — check the bus manually now."
             )
         else:
             text = f"🚌 QNX BusSafe alert {kind}: {name} ({sid}), Bus {bus_id}."
@@ -456,7 +516,7 @@ class QnxBridge:
                     self._ingest_fleet_state(bus_id, body.get("fleetState"))
                 events = body.get("events")
                 if isinstance(events, list) and events:
-                    for event in events:
+                    for event in events[:MAX_EVENTS]:
                         self._observe_event(bus_id, event)
                 elif path in ("/api/attendance", "/api/notifications"):
                     # Direct endpoint post: the body itself is the event.
@@ -484,7 +544,10 @@ class QnxBridge:
                 bus = self._bus(bus_id)
                 bus["tracker_status"].setdefault(sid, "waiting")
                 if payload.get("name"):
-                    bus["names"][sid] = str(payload["name"])
+                    bus["names"][sid] = "".join(
+                        ch for ch in str(payload["name"])[:80]
+                        if ch.isprintable()
+                    )
                 return
             if not sid_raw:
                 # board_all_stop carries no ids; the fleetState snapshot
