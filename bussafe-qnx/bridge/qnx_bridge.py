@@ -85,7 +85,18 @@ PORT = _env_int("BUSSAFE_PORT", 14570)
 if not 1 <= PORT <= 65535:
     PORT = 14570
 POLL_SECONDS = min(3600.0, max(1.0, _env_float("BUSSAFE_POLL_SECONDS", 5.0)))
+def _valid_secret(secret) -> bool:
+    # Same rule as the monitor: 8-128 printable non-space chars. A
+    # newline/space would inject extra protocol lines via AUTH.
+    return (isinstance(secret, str) and 8 <= len(secret) <= 128
+            and all(0x21 <= ord(ch) <= 0x7e for ch in secret))
+
+
 SECRET = os.environ.get("BUSSAFE_SECRET", "").strip()
+if SECRET and not _valid_secret(SECRET):
+    print("[qnx-bridge] BUSSAFE_SECRET invalid (need 8-128 printable "
+          "non-space chars); ignoring it", flush=True)
+    SECRET = ""
 
 CONNECT_TIMEOUT = 2.0     # seconds; QEMU slirp accepts then EOFs when down
 BREAKER_SECONDS = 5.0     # after a failure, fail fast for this long
@@ -95,6 +106,7 @@ MAX_BUSES = 64
 MAX_ROSTER = 512
 MAX_EVENTS = 500
 MAX_PENDING = 1024
+PENDING_TTL_SECONDS = 1800.0   # stale non-ENDROUTE retries expire
 
 
 def _token(raw) -> str:
@@ -211,6 +223,8 @@ class MonitorClient:
             if "AUTH_REQUIRED" in greeting[0] and not self.secret:
                 raise MonitorUnavailable(
                     "monitor requires AUTH but BUSSAFE_SECRET is not set")
+            if self.secret and not _valid_secret(self.secret):
+                raise MonitorUnavailable("invalid BUSSAFE_SECRET format")
             if self.secret:
                 # AUTH even if the greeting does not demand it: a
                 # secret mismatch must fail loudly here, not silently
@@ -283,7 +297,7 @@ class QnxBridge:
         self.alerts = []          # alertFeed-shaped dicts, newest last
         self.last_status = {}     # bus_id -> STATUS snapshot dict
         self.connected = False
-        self.pending = []         # (op, bus_id, sid) retries, monitor-down
+        self.pending = []         # (op, bus_id, sid, queued_at) retries
         self.log_lines = []
         self._poll_started = False
         self._status_cache = None   # last built status_payload (readers
@@ -305,7 +319,10 @@ class QnxBridge:
     # -- logging -----------------------------------------------------------
     def log(self, message: str) -> None:
         line = f"[qnx-bridge] {message}"
-        print(line, flush=True)
+        try:
+            print(line, flush=True)
+        except (BrokenPipeError, OSError):
+            pass   # stdout gone must not kill the poll thread
         self.log_lines.append(line)
         if len(self.log_lines) > MAX_LOG_LINES:
             del self.log_lines[: len(self.log_lines) - MAX_LOG_LINES]
@@ -332,6 +349,11 @@ class QnxBridge:
         # only: a restart loses it. Never swallow it as plain success.
         if any("WARN STATE_NOT_PERSISTED" in l for block in blocks for l in block):
             self.log(f"monitor state NOT persisted (bus {bus_id}) -- restart would lose events")
+            bus = self.buses.get(bus_id)
+            if bus is not None and bus.get("warn_alerted"):
+                return   # once per route: WARN spam evicts real alerts
+            if bus is not None:
+                bus["warn_alerted"] = True
             self._record_alert(bus_id, "STATE_NOT_PERSISTED", "-")
 
     # -- roster / state helpers --------------------------------------------
@@ -350,6 +372,7 @@ class QnxBridge:
                 "names": {},
                 "absent": set(),
                 "swept": False,
+                "warn_alerted": False,
             }
             self.buses[bus_id] = bus
         return bus
@@ -479,18 +502,32 @@ class QnxBridge:
                     self.log(f"late roster register failed: {exc}")
 
     # -- monitor operations --------------------------------------------------
+    def _prune_pending(self) -> None:
+        now = time.monotonic()
+        kept = []
+        for item in self.pending:
+            op = item[0]
+            queued_at = item[3] if len(item) > 3 else now
+            if op != "end" and now - queued_at > PENDING_TTL_SECONDS:
+                self.log(f"pending {item[:3]} expired after "
+                         f"{PENDING_TTL_SECONDS:.0f}s, dropping stale retry")
+            else:
+                kept.append(item)
+        self.pending = kept
+
     def _queue(self, op: str, bus_id: str, sid: str = "") -> None:
-        item = (op, bus_id, sid)
+        self._prune_pending()
+        item = (op, bus_id, sid, time.monotonic())
         # Dedupe only consecutive repeats: BOARD -> ALIGHT -> BOARD for
         # the same student while the monitor is down is a real sequence,
         # and collapsing it leaves the monitor in the wrong final state.
-        if self.pending and self.pending[-1] == item:
+        if self.pending and self.pending[-1][:3] == item[:3]:
             return
         if len(self.pending) >= MAX_PENDING:
             if op == "end":
                 # The sweep is the safety-critical op: evict the oldest
                 # non-end item rather than dropping ENDROUTE silently.
-                for i, (queued_op, _b, _s) in enumerate(self.pending):
+                for i, (queued_op, _b, _s, _t) in enumerate(self.pending):
                     if queued_op != "end":
                         dropped = self.pending.pop(i)
                         self.log(f"pending queue full, evicted {dropped} for ENDROUTE")
@@ -505,9 +542,10 @@ class QnxBridge:
         self.pending.append(item)
 
     def _has_pending(self, bus_id: str, sid: str = None) -> bool:
+        self._prune_pending()
         return any(
             b == bus_id and (sid is None or s == sid)
-            for _op, b, s in self.pending
+            for _op, b, s, _t in self.pending
         )
 
     def _monitor_route_id(self):
@@ -541,8 +579,9 @@ class QnxBridge:
         # Retry operations that failed while the monitor was down, so a
         # BOARD/ALIGHT/ENDROUTE is never silently lost. Failures
         # re-queue themselves for the next poll.
+        self._prune_pending()
         pending, self.pending = self.pending, []
-        for op, bus_id, sid in pending:
+        for op, bus_id, sid, _queued_at in pending:
             try:
                 if op == "board":
                     self._board(bus_id, sid)
@@ -588,6 +627,7 @@ class QnxBridge:
                 status = []
             if any(l == f"ROUTE {bus['route_id']} ACTIVE" for l in status):
                 bus["active"] = True
+                bus["warn_alerted"] = False
                 for line in status:
                     parts = line.split()
                     if len(parts) == 3 and parts[0] == "STUDENT":
@@ -599,6 +639,7 @@ class QnxBridge:
             self.log(f"route start for bus {bus_id} not accepted: {blocks[0]}")
             return False
         bus["active"] = True
+        bus["warn_alerted"] = False
         prior = dict(bus["students"])
         for sid, block in zip(roster, blocks[1:]):
             state = self._addstudent_state(block, sid)
@@ -862,7 +903,7 @@ class QnxBridge:
 
     def _end_route(self, bus_id: str) -> None:
         bus = self._bus(bus_id)
-        if any(op == "end" and b == bus_id for op, b, _s in self.pending):
+        if any(op == "end" and b == bus_id for op, b, _s, _t in self.pending):
             return
         if self._has_pending(bus_id):
             # Queued BOARD/ALIGHT must land before the sweep; ending now
@@ -934,6 +975,9 @@ class QnxBridge:
         bus["swept"] = True
 
     def _record_alert(self, bus_id: str, kind: str, sid: str) -> None:
+        if any(a.get("busId") == bus_id and a.get("kind") == kind
+               and a.get("studentId") == sid for a in self.alerts):
+            return   # dedupe at record: repeats must not evict real alerts
         bus = self._bus(bus_id)
         name = bus["names"].get(sid, sid)
         if kind == "STILL_ONBOARD":
@@ -999,13 +1043,21 @@ class QnxBridge:
                 events = body.get("events")
                 if isinstance(events, list) and events:
                     for event in events[:MAX_EVENTS]:
-                        self._observe_event(bus_id, event)
+                        try:
+                            self._observe_event(bus_id, event)
+                        except Exception as exc:
+                            # One bad event (e.g. over-long bus id)
+                            # must not kill the rest of the batch.
+                            self.log(f"observe_event swallowed error: {exc!r}")
                 elif path in ("/api/attendance", "/api/notifications"):
                     # Direct endpoint post: the body itself is the event.
-                    self._observe_event(
-                        bus_id,
-                        {"endpoint": path[len("/api"):], "payload": body},
-                    )
+                    try:
+                        self._observe_event(
+                            bus_id,
+                            {"endpoint": path[len("/api"):], "payload": body},
+                        )
+                    except Exception as exc:
+                        self.log(f"observe_event swallowed error: {exc!r}")
         except Exception as exc:  # the bridge must never break the tracker
             self.log(f"observe_request swallowed error: {exc!r}")
 
@@ -1096,7 +1148,13 @@ class QnxBridge:
         students = [l for l in lines if l.startswith("STUDENT ")]
         parts = route_line.split()
         route_id = parts[1] if len(parts) > 1 else "NONE"
-        for bus_id in self.buses:
+        for bus_id, bus in self.buses.items():
+            if bus.get("active") and route_id != bus["route_id"]:
+                # Monitor route ended / was taken by another bus:
+                # clear the stale active flag instead of trusting it.
+                bus["active"] = False
+                self.log(f"poll reconcile: bus {bus_id} route no longer "
+                         f"active on monitor (route={route_id})")
             # The snapshot is the monitor's global state: refresh every
             # bus, or a bus whose route ended / was replaced keeps
             # showing its old route as ACTIVE forever.

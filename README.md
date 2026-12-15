@@ -10,7 +10,7 @@
 > - Security note: monitor supports shared-secret AUTH (BUSSAFE_SECRET);
 >   without a secret it is unauthenticated — trusted vehicle LAN / loopback only,
 >   never internet-exposed; bridge is env-flagged default-off.
-> - Tests: protocol 20/20, robustness 25/25, bridge unit 28/28, limitations 16/16
+> - Tests: protocol 20/20, robustness 25/25, bridge unit 34/34, limitations 16/16
 >   (v1.1 core QNX-verified; grown suites host-verified). License: MIT.
 
 # Live School Bus Tracker — a pilot school in Tamil Nadu

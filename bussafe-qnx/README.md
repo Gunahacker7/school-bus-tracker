@@ -137,7 +137,7 @@ build, plus the bridge-unit and limitations suites. `bridge_test.py` talks to th
 | `tests/restart_test.py` | Persistence: build a route, snapshot `STATUS`, then restart the monitor (in our runs it was SIGKILLed mid-route) and compare — the recovered `STATUS` must match line for line, and the sweep on the recovered state must be correct | **13/13** (8 + 5) |
 | `tests/robust_test.py` | Abuse: empty/whitespace/CRLF lines, garbage commands, missing args, a 5000-char line, binary garbage with NULs, connect/disconnect churn (20 rapid cycles), then a full normal session on the same service life | **25/25** |
 | `tests/bridge_test.py` | End-to-end integration: drives the School Bus Tracker through its own HTTP API (check in 2, check out 1, complete the trip) and verifies the monitor-side effects and the alerts in the tracker feed. Needs the tracker running with the bridge enabled | **9/9** |
-| `tests/bridge_unit_test.py` | Bridge failure paths with a fake monitor (no tracker/QEMU needed): route loss mid-trip, wrong-route ownership guard, adopt-after-restart roster reconciliation, token edge ids, poll snapshot freshness, alert-feed dedupe, exact reply matching, WARN surfacing, per-bus roster isolation, lost-reply sweep replay capture, non-blocking read surfaces | **28/28** |
+| `tests/bridge_unit_test.py` | Bridge failure paths with a fake monitor (no tracker/QEMU needed): route loss mid-trip, wrong-route ownership guard, adopt-after-restart roster reconciliation, token edge ids, poll snapshot freshness, alert-feed dedupe, exact reply matching, WARN surfacing, per-bus roster isolation, lost-reply sweep replay capture, non-blocking read surfaces | **34/34** |
 | `tests/limitations_test.py` | Shared-secret AUTH (reject-before-auth, wrong-secret close, bridge AUTH), multi-client concurrency (idle client cannot lock others out, shared state), ENDROUTE idempotent replay incl. across monitor restart | **16/16** |
 
 `restart_test.py` expects to control the monitor process for the kill /
@@ -146,7 +146,7 @@ restart cycle — see the header comment in the file for its exact usage.
 Verified in QNX 8.0 under QEMU (monitor v1.1): **17/17 + 13/13 +
 robustness 19/19 + 9/9, bridge-down resilience 5/5**, corrupt-state
 recovery. The suites have since grown (protocol **20/20**, robustness
-**25/25**, bridge unit **28/28**, limitations **16/16**, monitor v1.3
+**25/25**, bridge unit **34/34**, limitations **16/16**, monitor v1.3
 with ABSENT state, AUTH, multi-client and sweep replay), re-verified
 on the host build via `make test` plus a host SIGKILL/restart cycle
 (13/13, same C source, `-Wall -Wextra` clean); Grown-suite counts are host-verified;
@@ -208,7 +208,7 @@ author's earlier project (also MIT).
 - **Pre-existing:** the School Bus Tracker web app in the repo root
   (earlier project, MIT) — BusSafe integrates with it, it is not claimed
   as new QNX work.
-- **Proof pointers:** test table above (20/20 + 13/13 + 25/25 + 28/28 + 16/16 host / 17/17 + 19/19 QNX v1.1 + 9/9,
+- **Proof pointers:** test table above (20/20 + 13/13 + 25/25 + 34/34 + 16/16 host / 17/17 + 19/19 QNX v1.1 + 9/9,
   bridge-down 5/5), demo video above, Devpost:
   https://devpost.com/software/bussafe-qnx-school-bus-boarding-safety-on-qnx-8-0
 

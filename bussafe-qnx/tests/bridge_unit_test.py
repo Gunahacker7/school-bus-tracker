@@ -280,5 +280,47 @@ check("no-show trip sweeps NEVER_BOARDED",
 b13._end_route("12")   # duplicate trip_completed must not re-sweep
 check("duplicate trip_completed does not re-sweep", len(b13.alerts) == 1)
 
+# Line-audit fixes: per-event isolation, alert dedupe, WARN once/route,
+# pending expiry, secret validation, poll reconcile.
+b14 = qb.QnxBridge(Fake(fresh_script))
+b14.observe_request("/api/sync", {"activeBusId": "12", "events": [
+    {"endpoint": "/attendance", "busId": "x" * 65,
+     "payload": {"studentId": "S1", "status": "boarded"}},
+    {"endpoint": "/attendance", "busId": "12",
+     "payload": {"studentId": "S1", "status": "boarded"}},
+]})
+check("one bad event does not kill batch",
+      b14._bus("12")["students"].get("S1") == "ONBOARD")
+
+b15 = qb.QnxBridge(Fake(lambda cmds: [["OK PONG"]]))
+b15._record_alert("12", "STILL_ONBOARD", "S1")
+b15._record_alert("12", "STILL_ONBOARD", "S1")
+check("alert dedupe at record", len(b15.alerts) == 1)
+b15._note_warn("12", [["WARN STATE_NOT_PERSISTED"]])
+b15._note_warn("12", [["WARN STATE_NOT_PERSISTED"]])
+check("WARN alert once per route",
+      [a["kind"] for a in b15.alerts].count("STATE_NOT_PERSISTED") == 1)
+
+b16 = qb.QnxBridge(Fake(lambda cmds: [["OK PONG"]]))
+b16._queue("board", "12", "S1")
+b16._queue("end", "12")
+old = time.monotonic() - qb.PENDING_TTL_SECONDS - 1
+b16.pending = [(op, b_, s, old) for op, b_, s, _t in b16.pending]
+b16._prune_pending()
+check("stale pending expires, ENDROUTE exempt",
+      [op for op, _b, _s, _t in b16.pending] == ["end"])
+
+check("secret with space/newline rejected",
+      not qb._valid_secret("bad secret1")
+      and not qb._valid_secret("bad\nsecret1")
+      and qb._valid_secret("good-secret-1"))
+
+b17 = qb.QnxBridge(Fake(lambda cmds: [["ROUTE RTE-99 ACTIVE",
+                                       "COUNT TOTAL 0"]]))
+bus17 = b17._bus("12"); bus17["active"] = True
+b17.poll_once()
+check("poll reconcile clears stale active", bus17["active"] is False)
+
+
 print(f"RESULT: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

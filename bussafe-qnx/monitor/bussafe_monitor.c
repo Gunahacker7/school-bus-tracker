@@ -101,6 +101,8 @@ static char         g_last_route_id[ID_LEN] = "";
 /* Optional shared secret (BUSSAFE_SECRET env). Empty = auth disabled
  * (reference/QEMU setup); set = AUTH required before any command. */
 static char g_secret[129] = "";
+static int g_state_dirty = 0;    /* last save failed: WARN stays sticky */
+static int g_state_degraded = 0; /* corrupt state discarded at startup */
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
@@ -219,6 +221,7 @@ static int save_state(void)
     }
     if (!f) {
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
+        g_state_dirty = 1;
         return 0;
     }
     fprintf(f, "%s\n", STATE_MAGIC);
@@ -241,10 +244,12 @@ static int save_state(void)
     if (ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0) {
         fclose(f);
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
+        g_state_dirty = 1;
         return 0;
     }
     if (fclose(f) != 0 || rename(tmp_path, g_state_path) != 0) {
         log_event("STATE_SAVE_FAILED", g_state_path, NULL);
+        g_state_dirty = 1;
         return 0;
     }
     {
@@ -259,6 +264,8 @@ static int save_state(void)
         dfd = open(slash ? dir : ".", O_RDONLY);
         if (dfd >= 0) { fsync(dfd); close(dfd); }
     }
+    g_state_dirty = 0;
+    g_state_degraded = 0;   /* fresh state persisted: no longer degraded */
     return 1;
 }
 
@@ -274,18 +281,21 @@ static void load_state(void)
     }
     if (!fgets(line, sizeof(line), f)) {
         fclose(f);
+        g_state_degraded = 1;
         log_event("STATE_LOAD_BAD_HEADER", g_state_path, NULL);
         return;
     }
     if (strlen(line) == sizeof(line) - 1 &&
         line[sizeof(line) - 2] != '\n' && !feof(f)) {
         fclose(f);
+        g_state_degraded = 1;
         log_event("STATE_LOAD_BAD_HEADER", g_state_path, NULL);
         return;
     }
     line[strcspn(line, "\r\n")] = '\0';
     if (strcmp(line, STATE_MAGIC) != 0) {
         fclose(f);
+        g_state_degraded = 1;
         log_event("STATE_LOAD_BAD_HEADER", g_state_path, NULL);
         return;
     }
@@ -425,6 +435,7 @@ static void load_state(void)
         g_alert_count = 0;
         g_nlast_alerts = 0;
         g_last_route_id[0] = '\0';
+        g_state_degraded = 1;
         log_event(bad ? "STATE_LOAD_CORRUPT_DISCARDED"
                               : "STATE_LOAD_TRUNCATED_DISCARDED",
                       g_state_path, NULL);
@@ -436,6 +447,7 @@ static void load_state(void)
          * report a blank route. Discard rather than guess. */
         g_nstudents = 0; g_route_active = 0; g_alert_count = 0;
         g_nlast_alerts = 0; g_last_route_id[0] = '\0';
+        g_state_degraded = 1;
         log_event("STATE_LOAD_BAD_ROUTE_DISCARDED", g_state_path, NULL);
         return;
     }
@@ -506,7 +518,7 @@ static void reply1(int fd, const char *line) { reply_line(fd, line); reply_end(f
 static void reply1_saved(int fd, const char *line, int saved)
 {
     reply_line(fd, line);
-    if (!saved) reply_line(fd, "WARN STATE_NOT_PERSISTED");
+    if (!saved || g_state_dirty) reply_line(fd, "WARN STATE_NOT_PERSISTED");
     reply_end(fd);
 }
 
@@ -527,7 +539,8 @@ static int secret_matches(const char *given)
 
 /* Returns 1 if the connection should close (QUIT / failed AUTH).
  * *authed is per-connection state owned by the accept loop. */
-static int handle_command(int fd, char *line, int *authed)
+static int handle_command(int fd, char *line, int *authed,
+                          const char *peer_ip)
 {
     char cmd[32] = "", arg[160] = "", extra[32] = "";
     char out[LINE_LEN];
@@ -577,7 +590,7 @@ static int handle_command(int fd, char *line, int *authed)
         if (g_secret[0] && !secret_matches(arg)) {
             /* Close on failure: one guess per connection, and the
              * secret itself is never logged or echoed. */
-            log_event("AUTH_FAILED", NULL, NULL);
+            log_event("AUTH_FAILED", peer_ip ? peer_ip : "?", NULL);
             reply1(fd, "ERR AUTH_FAILED authentication failed");
             return 1;
         }
@@ -643,7 +656,7 @@ static int handle_command(int fd, char *line, int *authed)
         if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
         if (s->state == ST_ONBOARD) {
             snprintf(out, sizeof(out), "ERR ALREADY_ONBOARD %s", s->id);
-            reply1(fd, out);
+            reply1_saved(fd, out, !g_state_dirty);
             return 0;
         }
         if (s->state == ST_ALIGHTED) {
@@ -668,7 +681,7 @@ static int handle_command(int fd, char *line, int *authed)
         if (!s) { reply1(fd, "ERR FULL student table full"); return 0; }
         if (s->state == ST_ONBOARD) {
             snprintf(out, sizeof(out), "ERR ALREADY_ONBOARD %s", s->id);
-            reply1(fd, out);
+            reply1_saved(fd, out, !g_state_dirty);
             return 0;
         }
         s->state = ST_ONBOARD;
@@ -694,7 +707,7 @@ static int handle_command(int fd, char *line, int *authed)
         }
         if (s->state != ST_ONBOARD) {
             snprintf(out, sizeof(out), "ERR NOT_ONBOARD %s", s->id);
-            reply1(fd, out);
+            reply1_saved(fd, out, !g_state_dirty);
             return 0;
         }
         s->state = ST_ALIGHTED;
@@ -729,6 +742,10 @@ static int handle_command(int fd, char *line, int *authed)
                  "COUNT TOTAL %d ONBOARD %d ALIGHTED %d EXPECTED %d ABSENT %d",
                  g_nstudents, n_on, n_al, n_ex, n_ab);
         reply_line(fd, out);
+        if (g_state_degraded)
+            reply_line(fd, "DEGRADED STATE_CORRUPT_DISCARDED");
+        if (g_state_dirty)
+            reply_line(fd, "WARN STATE_NOT_PERSISTED");
         for (i = 0; i < g_nstudents; i++) {
             snprintf(out, sizeof(out), "STUDENT %.47s %s",
                      g_students[i].id, state_name(g_students[i].state));
@@ -759,6 +776,7 @@ static int handle_command(int fd, char *line, int *authed)
             snprintf(out, sizeof(out), "ALERTS %d", g_nlast_alerts);
             reply_line(fd, out);
             reply_line(fd, "REPLAY 1");
+            if (g_state_dirty) reply_line(fd, "WARN STATE_NOT_PERSISTED");
             reply_end(fd);
             log_event("ROUTE_END_REPLAY", g_last_route_id, NULL);
             return 0;
@@ -810,7 +828,7 @@ static int handle_command(int fd, char *line, int *authed)
         g_nstudents = 0;
         g_alert_count = 0;
         if (!save_state()) saved = 0;
-        if (!saved) reply_line(fd, "WARN STATE_NOT_PERSISTED");
+        if (!saved || g_state_dirty) reply_line(fd, "WARN STATE_NOT_PERSISTED");
         reply_end(fd);
         }
         log_event("ROUTE_END", ended_id, NULL);
@@ -896,6 +914,12 @@ int main(int argc, char **argv)
 
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { perror("socket"); return 1; }
+    if (listen_fd >= FD_SETSIZE) {
+        /* FD_SET past FD_SETSIZE is memory corruption, not an error. */
+        fprintf(stderr, "listen fd %d >= FD_SETSIZE\n", listen_fd);
+        close(listen_fd);
+        return 1;
+    }
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     memset(&addr, 0, sizeof(addr));
@@ -939,6 +963,7 @@ int main(int argc, char **argv)
 #define MAX_CLIENTS 16
         typedef struct {
             int fd;
+            char ip[16];
             char line[LINE_LEN];
             int pos, overflow, bad, authed;
             struct timespec start, last;
@@ -955,6 +980,10 @@ int main(int argc, char **argv)
             FD_ZERO(&rfds);
             FD_SET(listen_fd, &rfds);
             for (i = 0; i < MAX_CLIENTS; i++) {
+                if (clients[i].fd >= FD_SETSIZE) {
+                    close(clients[i].fd);
+                    clients[i].fd = -1;
+                }
                 if (clients[i].fd >= 0) {
                     FD_SET(clients[i].fd, &rfds);
                     if (clients[i].fd > maxfd) maxfd = clients[i].fd;
@@ -976,6 +1005,10 @@ int main(int argc, char **argv)
                 client_fd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
                 if (client_fd < 0) {
                     if (errno != EINTR) { perror("accept"); sleep(1); }
+                } else if (client_fd >= FD_SETSIZE) {
+                    log_event("CLIENT_REJECT_FD_TOO_LARGE",
+                              inet_ntoa(caddr.sin_addr), NULL);
+                    close(client_fd);
                 } else {
                     int slot = -1;
                     for (i = 0; i < MAX_CLIENTS; i++)
@@ -993,15 +1026,23 @@ int main(int argc, char **argv)
                                    &stv, sizeof(stv));
                         memset(&clients[slot], 0, sizeof(clients[slot]));
                         clients[slot].fd = client_fd;
+                        snprintf(clients[slot].ip,
+                                 sizeof(clients[slot].ip), "%s",
+                                 inet_ntoa(caddr.sin_addr));
                         clients[slot].authed = (g_secret[0] == '\0');
                         clients[slot].start = now_ts;
                         clients[slot].last = now_ts;
                         log_event("CLIENT_CONNECT",
                                   inet_ntoa(caddr.sin_addr), NULL);
                         send_deadline_reset();
-                        reply1(client_fd, g_secret[0]
-                               ? "BUSSAFE 1.3 READY AUTH_REQUIRED"
-                               : "BUSSAFE 1.3 READY");
+                        {
+                            char greet[64];
+                            snprintf(greet, sizeof(greet),
+                                     "BUSSAFE 1.3 READY%s%s",
+                                     g_secret[0] ? " AUTH_REQUIRED" : "",
+                                     g_state_degraded ? " DEGRADED" : "");
+                            reply1(client_fd, greet);
+                        }
                     }
                 }
             }
@@ -1014,7 +1055,7 @@ int main(int argc, char **argv)
                     (g_secret[0] && !c->authed &&
                      now_ts.tv_sec - c->start.tv_sec > 10))
                     close_it = 1;   /* life / idle / auth cap */
-                if (!close_it && FD_ISSET(c->fd, &rfds)) {
+                if (!close_it && c->fd < FD_SETSIZE && FD_ISSET(c->fd, &rfds)) {
                     char chunk[1024];
                     ssize_t r = recv(c->fd, chunk, sizeof(chunk), 0);
                     ssize_t k;
@@ -1041,7 +1082,7 @@ int main(int argc, char **argv)
                                     reply1(c->fd,
                                            "ERR BADARG control bytes in line");
                                 } else if (handle_command(c->fd, c->line,
-                                                          &c->authed)) {
+                                                          &c->authed, c->ip)) {
                                     close_it = 1;   /* QUIT / AUTH failed */
                                 }
                                 c->pos = 0; c->overflow = 0; c->bad = 0;
